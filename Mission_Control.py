@@ -2317,14 +2317,16 @@ with tab1:
                 if country in ['USD', 'JPY'] and time_str and time_str.lower() != 'all day':
                     if impact == 'High' or any(keyword in title.lower() for keyword in ['cpi', 'fomc', 'fed', 'payroll', 'nfp', 'inflation', 'retail sales', 'wage price', 'interest rate', 'rate decision']):
                         try:
-                            event_dt_est = pytz.timezone('US/Eastern').localize(datetime.strptime(f"{date_str} {time_str.replace('am', 'AM').replace('pm', 'PM')}", "%m-%d-%Y %I:%M%p"))
-                            hours_until = (event_dt_est - datetime.now(pytz.timezone('US/Eastern'))).total_seconds() / 3600.0
-                            if hours_until > -1.0: 
+                            event_dt_utc = pytz.utc.localize(
+                                datetime.strptime(f"{date_str} {time_str.replace('am', 'AM').replace('pm', 'PM')}", "%m-%d-%Y %I:%M%p")
+                            )
+                            hours_until = (event_dt_utc - datetime.now(pytz.utc)).total_seconds() / 3600.0
+                            if hours_until > -1.0:
                                 is_critical = any(kw in title.lower() for kw in ['cpi', 'inflation', 'fomc', 'fed ', 'interest rate', 'rate decision'])
                                 events_list.append({
                                     "Event": f"{country}: {title}",
                                     "Severity": '🔴 High' if impact == 'High' else ('🟡 Medium' if impact == 'Medium' else ('🟢 Low' if impact == 'Low' else '⚪ None')),
-                                    "Time (AEST)": event_dt_est.astimezone(pytz.timezone('Australia/Brisbane')).strftime('%a %I:%M %p'),
+                                    "Time (AEST)": event_dt_utc.astimezone(pytz.timezone('Australia/Brisbane')).strftime('%a %I:%M %p'),
                                     "Hours Until": hours_until,
                                     "Critical": is_critical
                                 })
