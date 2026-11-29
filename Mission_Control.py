@@ -2214,9 +2214,14 @@ if account:
         if "2026-10-29" in clean_cash_flows: del clean_cash_flows["2026-10-29"]
 
     total_var = 0.0
+    saved_t_states_top = trading_state.get("trade_states", trading_state) if isinstance(trading_state, dict) else {}
     if positions:
         for p in positions:
             sym = p['symbol']
+            t_st = saved_t_states_top.get(sym, {}) if isinstance(saved_t_states_top, dict) else {}
+            # Positions past breakeven (ratcheted or runner) contribute 0% open heat
+            if t_st.get("runner_active") or str(t_st.get("max_ratchet_tag", "BASE")) != "BASE":
+                continue
             mv = abs(float(p['market_value']))
             current_atr = json_signals.get(sym, {}).get("atr_norm", 0.03) if sym in json_signals and isinstance(json_signals[sym], dict) else 0.03
             total_var += mv * float(np.clip(current_atr * 1.50, 0.025, 0.100))
@@ -2227,7 +2232,7 @@ if account:
     col2.metric("Day P/L", f"${daily_pl_abs:,.2f}")
     col_alpha.metric("Daily Alpha (vs SPY)", f"{daily_alpha:+.2f}%", f"SPY: {spy_return:+.2f}%", delta_color="normal")
     col3.metric("Buying Power", f"${buying_power:,.2f}")
-    col_var.metric("Open Risk (VaR)", f"${total_var:,.2f}", f"-{var_pct:.2f}% Eq", delta_color="inverse")
+    col_var.metric("Open Heat (Cap 16%)", f"${total_var:,.2f}", f"{var_pct:.2f}% / 16% Eq", delta_color="inverse")
 
     logs = read_bot_logs()
     last_run_str, last_run_dt, parsed_signals, watchlist_data, conviction_data, model_health, neo4j_status = parse_latest_run_logic(logs, inference_state, df_ex)

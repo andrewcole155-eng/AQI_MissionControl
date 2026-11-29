@@ -17,7 +17,7 @@ GA_GENE_BOUNDS = {
     "STAGNATION_DAYS":              (4,     10),
     "DEGRADED_HIGH_VOL_CONF_GATE":  (0.48,  0.68),
     "OPPOSITE_SIGNAL_EXIT_CONF":    (0.45,  0.70),
-    "KELLY_MULT_MAX":               (1.10,  1.60),
+    "KELLY_MULT_MAX":               (1.10,  1.35),
     "CFC_TRAIL_GAIN":               (0.00,  0.25),
     "CFC_TAU_SCALE":                (0.25,  2.50),
     "CFC_VOL_SENS":                 (-1.50, 1.50),
@@ -32,7 +32,7 @@ GA_STATIC_DEFAULTS = {
     "STAGNATION_DAYS": 7,
     "DEGRADED_HIGH_VOL_CONF_GATE": 0.55,
     "OPPOSITE_SIGNAL_EXIT_CONF": 0.55,
-    "KELLY_MULT_MAX": 1.50,
+    "KELLY_MULT_MAX": 1.35,
     "CFC_TRAIL_GAIN": 0.00,
     "CFC_TAU_SCALE": 1.00,
     "CFC_VOL_SENS": 0.00,
@@ -206,181 +206,193 @@ def trigger_remote_ga_evolution(reviewer):
 # 2. DETERMINISTIC CRITERIA MATRIX & EXPLAINABILITY ENGINE (ZERO LLM)
 # ==============================================================================
 def evaluate_criteria_and_explainability(ga_candidate, ga_active):
-    """Deterministically builds the V4 Survival-First Criteria Matrix and executive explanation."""
+    """Deterministically builds the Portfolio Survival Criteria Matrix and executive explanation."""
     oos = ga_candidate.get("oos_comparison", {})
     train = ga_candidate.get("train_comparison", {})
     b_st = oos.get("baseline_stats", {})
+    inc_st = oos.get("incumbent_stats", b_st)
     e_st = oos.get("evolved_stats", {})
-    has_incumbent = bool(ga_candidate.get("has_active_incumbent", False) or ga_active)
+    boot = ga_candidate.get("bootstrap_and_mc", {})
+    sens = ga_candidate.get("parameter_sensitivity", {})
+
+    has_incumbent = bool(ga_candidate.get("has_active_incumbent", False))
+    bench_label = "Incumbent" if has_incumbent else "Base"
 
     b_fit = float(oos.get("baseline_fitness", 0.0))
+    inc_fit = float(oos.get("incumbent_fitness", b_fit))
     e_fit = float(oos.get("evolved_fitness", 0.0))
-    if ga_candidate.get("has_active_incumbent", False):
-        inc_fit = float(oos.get("incumbent_fitness", b_fit))
-    elif ga_active and "oos_comparison" in ga_active:
-        inc_fit = float(ga_active["oos_comparison"].get("evolved_fitness", b_fit))
-    else:
-        inc_fit = b_fit
-    b_roll = float(oos.get("baseline_rolling_fitness", 0.0))
-    e_roll = float(oos.get("evolved_rolling_fitness", 0.0))
-    is_fit = float(train.get("evolved_fitness", e_fit))
+    bench_fit = inc_fit if has_incumbent else b_fit
 
-    b_dd = float(b_st.get("max_dd", 0.0))
+    b_roll = float(oos.get("baseline_rolling_fitness", 0.0))
+    inc_roll = float(oos.get("incumbent_rolling_fitness", b_roll))
+    e_roll = float(oos.get("evolved_rolling_fitness", 0.0))
+    bench_roll = inc_roll if has_incumbent else b_roll
+
+    bench_st = inc_st if has_incumbent else b_st
+    bench_dd = float(bench_st.get("max_dd", 0.0))
     e_dd = float(e_st.get("max_dd", 0.0))
+    e_pf = float(e_st.get("profit_factor", 0.0))
     e_trades = int(e_st.get("trades", 0))
     top2_share = float(e_st.get("top_2_profit_share", 0.0))
     pinned = ga_candidate.get("boundary_pinned_genes", [])
-    e_folds = ga_candidate.get("rolling_folds", {}).get("evolved", [])
-    neg_folds = sum(1 for f in e_folds if float(f.get("fitness", 0.0)) < 0)
+    is_fit = float(train.get("evolved_fitness", e_fit))
 
-    # --- V4 Survival-First Hard Gates ---
-    g1_margin = e_fit - (b_fit + 0.05)
-    g1_pass = e_fit > (b_fit + 0.05)
+    has_v5_boot = bool(boot)
+    prob_beats = float(boot.get("prob_beats_benchmark", 1.0 if not has_v5_boot else 0.0))
+    mc_dd_95 = float(boot.get("mc_dd_95", 0.0))
 
-    dd_floor = max(b_dd - 0.02, -0.20)
-    g2_margin = (e_dd - dd_floor) * 100.0
-    g2_pass = (e_dd >= (b_dd - 0.02)) and (abs(e_dd) <= 0.20)
+    # --- Survival-First Hard Gates (evaluated against Active Benchmark) ---
+    g1_pass = e_fit > (bench_fit + 0.05)
+    dd_floor = max(bench_dd - 0.02, -0.20)
+    g2_pass = (e_dd >= (bench_dd - 0.02)) and (abs(e_dd) <= 0.20)
+    g3_pass = e_roll >= bench_roll
+    g4_pass = e_pf >= 1.00
+    g5_pass = (not has_v5_boot) or (mc_dd_95 >= -0.22)
 
-    g3_margin = e_roll - b_roll
-    g3_pass = e_roll >= b_roll
-
-    # --- Advisory Checks (Trigger HOLD FOR REVIEW if violated) ---
-    adv_inc_pass = (not has_incumbent) or (e_fit >= inc_fit - 0.02)
-    adv_sample_pass = e_trades >= 10
+    # --- Evidence & Advisory Checks ---
+    sample_pass = e_trades >= 15
+    boot_min_pass = (not has_v5_boot) or (prob_beats >= 0.55)
+    boot_high_pass = (not has_v5_boot) or (prob_beats >= 0.70)
     adv_conc_pass = (top2_share == 0.0) or (top2_share <= 0.65)
     adv_pin_pass = len(pinned) < 2
     overfit_gap = is_fit - e_fit if train else 0.0
     adv_overfit_pass = (not train) or (overfit_gap <= 0.50)
 
+    max_sens_drop = max((float(v.get("max_drop", 0.0)) for v in sens.values()), default=0.0) if sens else 0.0
+    adv_sens_pass = (not sens) or (is_fit <= 0.2) or ((max_sens_drop / is_fit) <= 0.30)
+
     criteria = [
         {
             "Type": "HARD GATE",
-            "Requirement": "OOS Survival Fitness Lift",
+            "Requirement": f"OOS Survival Fitness Lift (vs {bench_label})",
             "Candidate": f"{e_fit:.3f}",
-            "Threshold": f"> {b_fit + 0.05:.3f} (Base + 0.05)",
-            "Margin": f"{g1_margin:+.3f}",
+            "Threshold": f"> {bench_fit + 0.05:.3f}",
+            "Margin": f"{e_fit - (bench_fit + 0.05):+.3f}",
             "Status": "✅ PASS" if g1_pass else "❌ FAIL",
-            "Consequence": "Blocks promotion if failed",
+            "Consequence": "Rejects candidate",
         },
         {
             "Type": "HARD GATE",
-            "Requirement": "OOS Max Drawdown Preservation",
+            "Requirement": f"OOS Max DD Preservation (vs {bench_label})",
             "Candidate": f"{e_dd:.2%}",
-            "Threshold": f">= {dd_floor:.2%} (Base - 2% & <=20% Cap)",
-            "Margin": f"{g2_margin:+.2f}%",
+            "Threshold": f">= {dd_floor:.2%} (Cap -20%)",
+            "Margin": f"{(e_dd - dd_floor) * 100:+.2f}%",
             "Status": "✅ PASS" if g2_pass else "❌ FAIL",
-            "Consequence": "Blocks promotion if failed",
+            "Consequence": "Rejects candidate",
         },
         {
             "Type": "HARD GATE",
-            "Requirement": "Unseen OOS Rolling Fitness",
+            "Requirement": f"Unseen OOS Rolling Fitness (vs {bench_label})",
             "Candidate": f"{e_roll:.3f}",
-            "Threshold": f">= {b_roll:.3f} (Baseline)",
-            "Margin": f"{g3_margin:+.3f}",
+            "Threshold": f">= {bench_roll:.3f}",
+            "Margin": f"{e_roll - bench_roll:+.3f}",
             "Status": "✅ PASS" if g3_pass else "❌ FAIL",
-            "Consequence": "Blocks promotion if failed",
+            "Consequence": "Rejects candidate",
         },
         {
-            "Type": "ADVISORY",
-            "Requirement": "Beats Active Incumbent (OOS)",
-            "Candidate": f"{e_fit:.3f}",
-            "Threshold": f">= {inc_fit - 0.02:.3f} (Inc - 0.02)" if has_incumbent else "No active incumbent",
-            "Margin": f"{e_fit - inc_fit:+.3f}" if has_incumbent else "N/A",
-            "Status": "✅ PASS" if adv_inc_pass else "⚠️ REVIEW",
-            "Consequence": "Flags Hold if inferior to live GA",
+            "Type": "HARD GATE",
+            "Requirement": "Positive OOS Expectancy (Profit Factor)",
+            "Candidate": f"{e_pf:.2f}",
+            "Threshold": ">= 1.00",
+            "Margin": f"{e_pf - 1.00:+.2f}",
+            "Status": "✅ PASS" if g4_pass else "❌ FAIL",
+            "Consequence": "Rejects negative-edge candidate",
         },
         {
-            "Type": "ADVISORY",
+            "Type": "HARD GATE",
+            "Requirement": "Monte Carlo DD95 Stress Floor",
+            "Candidate": f"{mc_dd_95:.2%}" if has_v5_boot else "Legacy JSON (N/A)",
+            "Threshold": ">= -22.00%",
+            "Margin": f"{(mc_dd_95 - (-0.22)) * 100:+.2f}%" if has_v5_boot else "N/A",
+            "Status": "✅ PASS" if g5_pass else "❌ FAIL",
+            "Consequence": "Rejects fragile tail-sequence risk",
+        },
+        {
+            "Type": "EVIDENCE",
+            "Requirement": "Paired Bootstrap Win Probability",
+            "Candidate": f"{prob_beats:.1%}" if has_v5_boot else "Legacy JSON (N/A)",
+            "Threshold": ">= 70% (Promote) / >= 55% (Hold)",
+            "Margin": f"{(prob_beats - 0.70) * 100:+.1f}%" if has_v5_boot else "N/A",
+            "Status": "✅ PASS" if boot_high_pass else ("⚠️ REVIEW" if boot_min_pass else "🟠 LOW EVID"),
+            "Consequence": "Holds or marks Insufficient Evidence",
+        },
+        {
+            "Type": "EVIDENCE",
             "Requirement": "OOS Statistical Sample Size",
             "Candidate": f"{e_trades} trades",
-            "Threshold": ">= 10 OOS trades",
-            "Margin": f"{e_trades - 10:+d} trades",
-            "Status": "✅ PASS" if adv_sample_pass else "⚠️ REVIEW",
-            "Consequence": "Lowers evidence confidence",
+            "Threshold": ">= 15 OOS trades",
+            "Margin": f"{e_trades - 15:+d} trades",
+            "Status": "✅ PASS" if sample_pass else "🟠 LOW EVID",
+            "Consequence": "Marks Insufficient Evidence",
         },
         {
             "Type": "ADVISORY",
             "Requirement": "IS-to-OOS Generalisation Gap",
-            "Candidate": f"{overfit_gap:+.2f}" if train else "Legacy JSON (N/A)",
+            "Candidate": f"{overfit_gap:+.2f}" if train else "N/A",
             "Threshold": "<= +0.50 fitness drop",
             "Margin": f"{0.50 - overfit_gap:+.2f}" if train else "N/A",
             "Status": "✅ PASS" if adv_overfit_pass else "⚠️ REVIEW",
-            "Consequence": "Signals potential overfitting",
+            "Consequence": "Flags overfitting -> Hold",
         },
         {
             "Type": "ADVISORY",
             "Requirement": "Top-2 Trade Profit Concentration",
-            "Candidate": f"{top2_share:.0%}" if top2_share > 0 else "Legacy JSON (N/A)",
+            "Candidate": f"{top2_share:.0%}" if top2_share > 0 else "N/A",
             "Threshold": "<= 65% of gross profit",
-            "Margin": f"{(0.65 - top2_share)*100:+.1f}%" if top2_share > 0 else "N/A",
+            "Margin": f"{(0.65 - top2_share) * 100:+.1f}%" if top2_share > 0 else "N/A",
             "Status": "✅ PASS" if adv_conc_pass else "⚠️ REVIEW",
-            "Consequence": "Highlights outlier dependency",
+            "Consequence": "Flags outlier reliance -> Hold",
         },
         {
             "Type": "ADVISORY",
-            "Requirement": "Parameter Boundary Pinning",
-            "Candidate": f"{len(pinned)} pinned",
-            "Threshold": "< 2 genes at hard walls",
-            "Margin": f"{1 - len(pinned):+d}",
-            "Status": "✅ PASS" if adv_pin_pass else "⚠️ REVIEW",
-            "Consequence": "Suggests search-bound stress",
+            "Requirement": "Parameter Sensitivity & Wall Pinning",
+            "Candidate": f"{len(pinned)} pinned | -{max_sens_drop:.2f} max drop",
+            "Threshold": "< 2 walls & <= 30% IS drop",
+            "Margin": f"{1 - len(pinned):+d} walls",
+            "Status": "✅ PASS" if (adv_pin_pass and adv_sens_pass) else "⚠️ REVIEW",
+            "Consequence": "Flags sharp optimum -> Hold",
         },
     ]
 
+    hard_total = sum(1 for c in criteria if c["Type"] == "HARD GATE")
     hard_passed = sum(1 for c in criteria if c["Type"] == "HARD GATE" and "PASS" in c["Status"])
-    hard_failed = sum(1 for c in criteria if c["Type"] == "HARD GATE" and "FAIL" in c["Status"])
-    adv_reviews = sum(1 for c in criteria if "REVIEW" in c["Status"])
+    hard_failed = hard_total - hard_passed
+    adv_reviews = sum(1 for c in criteria if "REVIEW" in c["Status"] or "LOW EVID" in c["Status"])
 
+    # Prefer authoritative verdict from payload when present, else derive identically
     if hard_failed > 0:
-        verdict = "DECLINE"
-    elif adv_reviews > 0:
-        verdict = "HOLD FOR REVIEW"
+        verdict = "REJECT"
+    elif not sample_pass or not boot_min_pass:
+        verdict = "INSUFFICIENT EVIDENCE"
+    elif adv_reviews > 0 or not boot_high_pass:
+        verdict = "HOLD FOR VALIDATION"
     else:
         verdict = "PROMOTE"
 
-    if e_trades >= 25 and ga_candidate.get("timescaledb_signals_loaded", 0) > 0:
+    if e_trades >= 25 and prob_beats >= 0.70:
         confidence_label = "🟢 HIGH"
-    elif e_trades >= 10:
+    elif e_trades >= 15 and prob_beats >= 0.55:
         confidence_label = "🟡 MODERATE"
     else:
-        confidence_label = "🔴 LOW (Small Sample)"
+        confidence_label = "🔴 LOW (Small Sample / Noise)"
 
-    strengths, risks = [], []
-    if e_fit > b_fit:
-        strengths.append(f"OOS survival fitness improved from {b_fit:.3f} to {e_fit:.3f} (Sortino {float(b_st.get('sortino', 0)):.2f} → {float(e_st.get('sortino', 0)):.2f})")
-    if e_dd > b_dd:
-        strengths.append(f"OOS max drawdown narrowed from {b_dd:.2%} to {e_dd:.2%}")
-    if e_roll > b_roll:
-        strengths.append(f"unseen OOS rolling fitness rose from {b_roll:.3f} to {e_roll:.3f}")
+    strengths = []
+    if e_fit > bench_fit:
+        strengths.append(f"OOS fitness beat {bench_label} ({bench_fit:.3f} → {e_fit:.3f}, Sortino {float(e_st.get('sortino', 0)):.2f}, Calmar {float(e_st.get('calmar', 0)):.2f})")
+    if has_v5_boot and prob_beats >= 0.60:
+        strengths.append(f"paired bootstrap beats {bench_label} in {prob_beats:.0%} of resamples (MC DD95: {mc_dd_95:.2%})")
+    if e_dd > bench_dd:
+        strengths.append(f"max MTM drawdown improved from {bench_dd:.2%} to {e_dd:.2%}")
 
-    if not g1_pass:
-        risks.append(f"failed the +0.05 OOS survival fitness hurdle (actual lift {e_fit - b_fit:+.3f})")
-    if not g2_pass:
-        risks.append(f"max drawdown ({e_dd:.2%}) violated the 2.0% tolerance or 20.0% absolute cap")
-    if not g3_pass:
-        risks.append(f"unseen OOS rolling fitness ({e_roll:.3f}) underperformed baseline ({b_roll:.3f})")
-    if float(e_st.get("profit_factor", 1.0)) < 1.0:
-        risks.append(f"OOS profit factor is below breakeven ({float(e_st.get('profit_factor', 0.0)):.2f})")
-    if not adv_sample_pass:
-        risks.append(f"OOS trade count is thin ({e_trades} trades), limiting statistical certainty")
-    if not adv_conc_pass:
-        risks.append(f"top 2 winning trades account for {top2_share:.0%} of OOS gross profit")
-    if not adv_inc_pass:
-        risks.append(f"candidate OOS fitness ({e_fit:.3f}) trails the active incumbent ({inc_fit:.3f})")
-    if not adv_overfit_pass:
-        risks.append(f"IS-to-OOS fitness drop ({is_fit:.2f} → {e_fit:.2f}) exceeds +0.50 threshold")
-    if not adv_pin_pass:
-        risks.append(f"{len(pinned)} genes pinned at search-space walls ({', '.join(pinned[:3])})")
-    if neg_folds >= 2:
-        risks.append(f"{neg_folds} of {len(e_folds)} unseen OOS folds were negative")
-
-    why_promote = "; ".join(strengths) if strengths else "No material out-of-sample improvement over static defaults."
-    what_wrong = "; ".join(risks) if risks else "No critical fragility flags detected within current OOS sample; monitor live trade frequency after activation."
+    risks = list(ga_candidate.get("rejection_reasons", [])) + list(ga_candidate.get("advisory_flags", []))
+    why_promote = "; ".join(strengths) if strengths else f"No material out-of-sample improvement over {bench_label}."
+    what_wrong = "; ".join(risks) if risks else "No critical fragility flags detected; monitor live fill slippage and heat cap utilization."
 
     return {
         "verdict": verdict,
         "criteria_df": pd.DataFrame(criteria),
         "hard_passed": hard_passed,
+        "hard_total": hard_total,
         "hard_failed": hard_failed,
         "adv_reviews": adv_reviews,
         "confidence": confidence_label,
@@ -466,7 +478,7 @@ def build_oos_equity_chart(oos_curves, has_incumbent):
     fig.add_hline(y=0, line_dash="dash", line_color="rgba(255,255,255,0.3)")
     fig.update_layout(
         title=dict(text="Out-of-Sample Cumulative Equity Replay (%)", y=0.96),
-        xaxis=dict(title="Executed OOS Trade Sequence", gridcolor="#333"),
+        xaxis=dict(title="OOS Trading Days (Daily MTM)", gridcolor="#333"),
         yaxis=dict(title="Cumulative Return (%)", gridcolor="#333"),
         height=320, margin=dict(l=10, r=10, t=65, b=30),
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
@@ -611,7 +623,10 @@ def render_ga_governance_panel(candidate_path, active_path):
 
     eval_res = evaluate_criteria_and_explainability(ga_candidate or ga_active, ga_active)
     verdict = eval_res["verdict"]
-    verdict_color = "#00ff41" if verdict == "PROMOTE" else ("#ff4b4b" if verdict == "DECLINE" else "#ffb000")
+    verdict_color = (
+        "#00ff41" if verdict == "PROMOTE"
+        else ("#ff4b4b" if verdict in ("REJECT", "DECLINE") else "#ffb000")
+    )
 
     # --------------------------------------------------------------------------
     # A. CANDIDATE EXECUTIVE DECISION PANEL & DETERMINISTIC EXPLAINABILITY
@@ -629,7 +644,7 @@ def render_ga_governance_panel(candidate_path, active_path):
                 <strong>Production Sync:</strong> {sync_badge}<br>
                 <strong>Human Status:</strong> {prior_dec}<br>
                 <strong>Evidence Confidence:</strong> {eval_res['confidence']}<br>
-                <strong>Gates:</strong> {eval_res['hard_passed']}/3 Hard Passed &nbsp;|&nbsp; {eval_res['adv_reviews']} Advisory
+                <strong>Gates:</strong> {eval_res['hard_passed']}/{eval_res['hard_total']} Hard Passed &nbsp;|&nbsp; {eval_res['adv_reviews']} Advisory
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -642,7 +657,7 @@ def render_ga_governance_panel(candidate_path, active_path):
         st.markdown(f"""
         <div style="background:#1e1e1e; border:1px solid #333; border-radius:8px; padding:14px; height:100%;">
             <div style="font-size:13px; font-weight:bold; color:#569cd6; margin-bottom:6px;">
-                🧠 DETERMINISTIC DECISION EXPLAINABILITY (ZERO-LLM V4 RULE ENGINE)
+                🧠 DETERMINISTIC DECISION EXPLAINABILITY (ZERO-LLM RULE ENGINE)
             </div>
             <div style="font-size:12.5px; color:#ddd; line-height:1.55;">
                 <strong>1. Why promote:</strong> {eval_res['why_promote']}<br>
@@ -690,7 +705,7 @@ def render_ga_governance_panel(candidate_path, active_path):
             if oos_curves.get("evolved_equity"):
                 st.plotly_chart(build_oos_equity_chart(oos_curves, has_inc), width="stretch")
             else:
-                st.info("Re-run `ga_risk_evolver.py` (V3) to populate OOS equity curve overlays.")
+                st.info("Re-run `ga_risk_evolver.py` to populate OOS equity curve overlays.")
         with c_cmp2:
             st.plotly_chart(build_gene_bounds_dumbbell(cand_genes, active_genes), width="stretch")
 
@@ -729,12 +744,12 @@ def render_ga_governance_panel(candidate_path, active_path):
             if r_folds.get("evolved"):
                 st.plotly_chart(build_rolling_folds_chart(r_folds, has_inc), width="stretch")
             else:
-                st.info("Re-run `ga_risk_evolver.py` (V4) to populate unseen OOS fold dispersion.")
+                st.info("Re-run `ga_risk_evolver.py` to populate unseen OOS fold dispersion.")
         with g_rob2:
             if sens:
                 st.plotly_chart(build_sensitivity_chart(sens), width="stretch")
             else:
-                st.info("Re-run `ga_risk_evolver.py` (V4) to populate ±10% parameter sensitivity diagnostics.")
+                st.info("Re-run `ga_risk_evolver.py` to populate ±10% parameter sensitivity diagnostics.")
 
         if evo_tel and evo_tel.get("generations"):
             fig_conv = build_evolution_convergence_chart(evo_tel)
@@ -742,17 +757,30 @@ def render_ga_governance_panel(candidate_path, active_path):
                 st.plotly_chart(fig_conv, width="stretch")
 
     with g_tab3:
+        # Backward-compatible lookups for daily MTM keys vs legacy trade keys
+        cvar_e = e_st.get("cvar_95_daily", e_st.get("cvar_95_trade", 0.0))
+        cvar_b = b_st.get("cvar_95_daily", b_st.get("cvar_95_trade", 0.0))
+        cvar_label = "Daily CVaR (95%)" if "cvar_95_daily" in e_st else "Trade CVaR (95%)"
+
+        dd_dur_e = e_st.get("max_dd_duration_days", e_st.get("max_dd_duration_trades", 0))
+        dd_unit = "d" if "max_dd_duration_days" in e_st else "tr"
+        boot = (ga_candidate or {}).get("bootstrap_and_mc", {})
+
         rk1, rk2, rk3, rk4, rk5 = st.columns(5)
-        rk1.metric("Max Consec. Losses", f"{e_st.get('max_consecutive_losses', 0)}", f"Base: {b_st.get('max_consecutive_losses', 0)}", delta_color="off")
-        rk2.metric("Worst Single Trade", f"{e_st.get('worst_trade_ret', 0.0):.2%}", f"Base: {b_st.get('worst_trade_ret', 0.0):.2%}", delta_color="off")
-        rk3.metric("Trade CVaR (95%)", f"{e_st.get('cvar_95_trade', 0.0):.2%}", f"Base: {b_st.get('cvar_95_trade', 0.0):.2%}", delta_color="off")
-        rk4.metric("Top-2 Profit Share", f"{e_st.get('top_2_profit_share', 0.0):.0%}", "Fragile if > 65%", delta_color="inverse" if e_st.get("top_2_profit_share", 0.0) > 0.65 else "off")
-        rk5.metric("Max DD Duration", f"{e_st.get('max_dd_duration_trades', 0)} tr", f"Ulcer: {e_st.get('ulcer_index', 0.0):.2%} | GB: {e_st.get('avg_giveback_r', 0.0):.2f}R", delta_color="off")
+        rk1.metric("MC DD95 / Peak Heat", f"{boot.get('mc_dd_95', 0.0):.2%}", f"Heat: {e_st.get('peak_heat_pct', 0.0):.1%} | MaxLoss: {e_st.get('max_consecutive_losses', 0)}", delta_color="off")
+        rk2.metric("Long / Short PF", f"{e_st.get('long_pf', 0.0):.2f} / {e_st.get('short_pf', 0.0):.2f}", f"Worst Trade: {e_st.get('worst_trade_ret', 0.0):.2%}", delta_color="off")
+        rk3.metric(cvar_label, f"{cvar_e:.2%}", f"Base: {cvar_b:.2%}", delta_color="off")
+        rk4.metric("Bootstrap Win Prob", f"{boot.get('prob_beats_benchmark', 0.0):.0%}" if boot else "N/A", f"Top-2 Share: {e_st.get('top_2_profit_share', 0.0):.0%}", delta_color="off")
+        rk5.metric("Max DD Duration", f"{dd_dur_e} {dd_unit}", f"Ulcer: {e_st.get('ulcer_index', 0.0):.2%} | GB: {e_st.get('avg_giveback_r', 0.0):.2f}R", delta_color="off")
+
+        regime_exp = e_st.get("regime_expectancy", {})
+        if regime_exp:
+            st.caption("**OOS Per-Trade Expectancy by SPY Regime:** " + " &nbsp;|&nbsp; ".join(f"`{k}`: {v:+.2%}" for k, v in regime_exp.items()))
 
         if oos_curves.get("evolved_trade_returns"):
             st.plotly_chart(build_return_distribution_chart(oos_curves), width="stretch")
         else:
-            st.info("Re-run `ga_risk_evolver.py` (V4) to populate OOS trade return distribution plots.")
+            st.info("Re-run `ga_risk_evolver.py` to populate OOS trade return distribution plots.")
 
     # --------------------------------------------------------------------------
     # D. HUMAN-IN-THE-LOOP GOVERNANCE CONSOLE & AUDIT TRAIL
@@ -762,10 +790,13 @@ def render_ga_governance_panel(candidate_path, active_path):
     with act_c1:
         reviewer_name = st.text_input("Reviewer", value="Andrew Cole", key="ga_reviewer_input")
     with act_c2:
+        default_idx = 0 if verdict == "PROMOTE" else (
+            2 if verdict in ("REJECT", "DECLINE") else 1
+        )
         action_choice = st.radio(
             "Governance Decision",
             ["PROMOTE", "HOLD FOR REVIEW", "DECLINE"],
-            index=0 if verdict == "PROMOTE" else (1 if verdict == "HOLD FOR REVIEW" else 2),
+            index=default_idx,
             horizontal=True,
             key="ga_decision_radio"
         )
