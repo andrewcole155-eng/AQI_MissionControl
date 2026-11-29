@@ -173,21 +173,39 @@ def submit_governance_decision(candidate_payload, decision, reviewer, rationale,
     except Exception as e:
         return False, f"Governance write failed: {e}"
 
+def _get_gspread_client():
+    """Authenticates via st.secrets first, then falls back to local config/google_creds.json."""
+    if "gcp_service_account" in st.secrets:
+        return gspread.service_account_from_dict(dict(st.secrets["gcp_service_account"]))
+    for creds_path in ("/app/config/google_creds.json", "config/google_creds.json"):
+        if os.path.exists(creds_path):
+            return gspread.service_account(filename=creds_path)
+    raise RuntimeError("No Google credentials found in st.secrets['gcp_service_account'] or config/google_creds.json.")
 
-def trigger_remote_ga_evolution(reviewer):
-    """Queues an on-demand ga_risk_evolver.py execution on AndrewSSH via GA_Governance!D1."""
+
+def trigger_remote_ga_evolution(reviewer, reset=False):
+    """Queues (or resets) an on-demand ga_risk_evolver.py execution on AndrewSSH via GA_Governance!D1."""
     now_iso = datetime.now(pytz.utc).isoformat()
     req_id = f"REQ-{datetime.now(pytz.utc).strftime('%Y%m%d-%H%M%S')}"
-    cmd_payload = {
-        "request_id": req_id,
-        "status": "REQUESTED",
-        "requested_by": reviewer,
-        "requested_at_utc": now_iso,
-        "message": "Queued from Mission Control — awaiting AndrewSSH watcher (<= 60s).",
-    }
+    cmd_payload = (
+        {
+            "request_id": req_id,
+            "status": "IDLE",
+            "requested_by": reviewer,
+            "requested_at_utc": now_iso,
+            "message": "Manually reset to IDLE from Mission Control.",
+        }
+        if reset
+        else {
+            "request_id": req_id,
+            "status": "REQUESTED",
+            "requested_by": reviewer,
+            "requested_at_utc": now_iso,
+            "message": "Queued from Mission Control — awaiting AndrewSSH watcher (<= 60s).",
+        }
+    )
     try:
-        credentials = st.secrets["gcp_service_account"]
-        gc = gspread.service_account_from_dict(credentials)
+        gc = _get_gspread_client()
         sh = gc.open("Angel_Bot_Logs")
         try:
             ws = sh.worksheet("GA_Governance")
@@ -195,11 +213,13 @@ def trigger_remote_ga_evolution(reviewer):
                 ws.add_cols(4 - ws.col_count)
         except gspread.exceptions.WorksheetNotFound:
             ws = sh.add_worksheet(title="GA_Governance", rows="5", cols="5")
-        ws.update(range_name="D1", values=[[json.dumps(cmd_payload)]])
+
+        ws.update_acell("D1", json.dumps(cmd_payload))
         load_ga_governance_bundle.clear()
-        return True, f"Queued remote GA evolution ({req_id}). AndrewSSH will pick it up within 60 seconds."
+        action_word = "Reset D1 to IDLE" if reset else f"Queued remote GA evolution ({req_id})"
+        return True, f"{action_word} → `{sh.url}`"
     except Exception as e:
-        return False, f"Failed to queue remote GA run: {e}"
+        return False, f"Failed to write GA_Governance!D1: {type(e).__name__}: {e}"
 
 
 # ==============================================================================
@@ -588,7 +608,7 @@ def render_ga_governance_panel(candidate_path, active_path):
     run_status = (run_state or {}).get("status", "IDLE")
     is_busy = run_status in ["REQUESTED", "RUNNING"]
 
-    r_col1, r_col2 = st.columns([1.4, 3.6])
+    r_col1, r_col2, r_col3 = st.columns([1.4, 0.8, 2.8])
     with r_col1:
         if st.button(
             "⏳ Evolution Running..." if is_busy else "🧬 Run GA Evolver Now",
@@ -597,12 +617,30 @@ def render_ga_governance_panel(candidate_path, active_path):
             width="stretch",
         ):
             ok, msg = trigger_remote_ga_evolution(st.session_state.get("ga_reviewer_input", "Andrew Cole"))
+            st.session_state["ga_run_feedback"] = (ok, msg)
             if ok:
-                st.info(msg)
-                time.sleep(0.6)
                 st.rerun()
-            else:
-                st.error(msg)
+    with r_col2:
+        if is_busy and st.button("🔄 Reset D1", key="ga_reset_d1_btn", width="stretch"):
+            ok, msg = trigger_remote_ga_evolution(st.session_state.get("ga_reviewer_input", "Andrew Cole"), reset=True)
+            st.session_state["ga_run_feedback"] = (ok, msg)
+            if ok:
+                st.rerun()
+    with r_col3:
+        if run_state:
+            badge = "🟡" if run_status == "REQUESTED" else ("🔵" if run_status == "RUNNING" else ("🟢" if run_status == "COMPLETED" else "🔴"))
+            ts_ref = run_state.get("completed_at_utc") or run_state.get("started_at_utc") or run_state.get("requested_at_utc", "")
+            st.caption(f"{badge} **Remote Evolver Status ({run_status}):** {run_state.get('message', '')} `{ts_ref[:19]}`")
+        else:
+            st.caption("Triggers `optimization/ga_risk_evolver.py` on `AndrewSSH` via `GA_Governance!D1` without opening VS Code.")
+
+    if "ga_run_feedback" in st.session_state:
+        fb_ok, fb_msg = st.session_state["ga_run_feedback"]
+        if fb_ok:
+            st.success(fb_msg)
+        else:
+            st.error(fb_msg)
+            
     with r_col2:
         if run_state:
             badge = "🟡" if run_status == "REQUESTED" else ("🔵" if run_status == "RUNNING" else ("🟢" if run_status == "COMPLETED" else "🔴"))
