@@ -1880,10 +1880,10 @@ def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
     elements.append(Paragraph("AQI Trade Performance & Tax Report", styles['Title']))
     elements.append(Spacer(1, 10))
     
+    plot_df = df_monthly[~df_monthly['Month'].isin(['Total', 'Avg'])].copy() if not df_monthly.empty else pd.DataFrame()
+
     # --- 1. TRADES OVER TIME CHART ---
-    if len(df_monthly) > 2:
-        plot_df = df_monthly[~df_monthly['Month'].isin(['Total', 'Avg'])].copy()
-        
+    if len(plot_df) >= 2:
         x = np.arange(len(plot_df))
         z = np.polyfit(x, plot_df['Total Trades'], 1)
         p = np.poly1d(z)
@@ -1894,7 +1894,7 @@ def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
             "data": {
                 "labels": plot_df['Month'].tolist(),
                 "datasets": [
-                    {"label": "Total Trades", "data": plot_df['Total Trades'].tolist(), "borderColor": "#569cd6", "fill": False, "borderWidth": 2, "pointRadius": 4, "lineTension": 0},
+                    {"label": "Total Trades", "data": [int(v) for v in plot_df['Total Trades']], "borderColor": "#569cd6", "fill": False, "borderWidth": 2, "pointRadius": 4, "lineTension": 0},
                     {"label": "Linear (Trend)", "data": trend_data, "borderColor": "#ff9800", "borderDash": [5, 5], "fill": False, "borderWidth": 1.5, "pointRadius": 0, "lineTension": 0}
                 ]
             },
@@ -1916,23 +1916,72 @@ def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
         except Exception:
             pass
 
-    # --- 2. MONTHLY PROFIT/LOSS OVER TIME CHART ---
-    if len(df_monthly) > 2:
-        pnl_df = df_monthly[~df_monthly['Month'].isin(['Total', 'Avg'])].copy()
-        x_pnl = np.arange(len(pnl_df))
-        z_pnl = np.polyfit(x_pnl, pnl_df['Profit/Loss'], 1)
+    # --- 2. LONGS VS. SHORTS PER MONTH CHART (SEASONALITY) ---
+    if len(plot_df) >= 2:
+        chart_config_ls = {
+            "type": "line",
+            "data": {
+                "labels": plot_df['Month'].tolist(),
+                "datasets": [
+                    {
+                        "label": "Long Trades",
+                        "data": [int(v) for v in plot_df['Long Trades']],
+                        "borderColor": "#2ecc71",
+                        "backgroundColor": "#2ecc71",
+                        "fill": False,
+                        "borderWidth": 2,
+                        "pointRadius": 4,
+                        "lineTension": 0
+                    },
+                    {
+                        "label": "Short Trades",
+                        "data": [int(v) for v in plot_df['Short Trades']],
+                        "borderColor": "#e74c3c",
+                        "backgroundColor": "#e74c3c",
+                        "fill": False,
+                        "borderWidth": 2,
+                        "pointRadius": 4,
+                        "lineTension": 0
+                    }
+                ]
+            },
+            "options": {
+                "title": {"display": True, "text": "Longs vs. Shorts Over Time (Monthly Seasonality)", "fontColor": "#333333"},
+                "legend": {"position": "bottom"},
+                "scales": {
+                    "yAxes": [{"ticks": {"beginAtZero": True, "precision": 0}, "gridLines": {"color": "#e5e5e5"}}],
+                    "xAxes": [{"gridLines": {"display": False}}]
+                }
+            }
+        }
+        
+        try:
+            encoded_chart_ls = urllib.parse.quote(json.dumps(chart_config_ls))
+            img_url_ls = f"https://quickchart.io/chart?w=800&h=180&bkg=white&c={encoded_chart_ls}"
+            resp_ls = requests.get(img_url_ls, timeout=5)
+            if resp_ls.status_code == 200:
+                img_buffer_ls = io.BytesIO(resp_ls.content)
+                elements.append(Image(img_buffer_ls, width=480, height=108))
+                elements.append(Spacer(1, 10))
+        except Exception:
+            pass
+
+    # --- 3. MONTHLY PROFIT/LOSS OVER TIME CHART ---
+    if len(plot_df) >= 2:
+        x_pnl = np.arange(len(plot_df))
+        z_pnl = np.polyfit(x_pnl, plot_df['Profit/Loss'], 1)
         p_pnl = np.poly1d(z_pnl)
         trend_pnl = p_pnl(x_pnl).tolist()
         
         chart_config_pnl = {
             "type": "bar",
             "data": {
-                "labels": pnl_df['Month'].tolist(),
+                "labels": plot_df['Month'].tolist(),
                 "datasets": [
                     {
                         "label": "Monthly P&L ($)",
-                        "data": pnl_df['Profit/Loss'].tolist(),
-                        "backgroundColor": ["#2ecc71" if val >= 0 else "#e74c3c" for val in pnl_df['Profit/Loss']],
+                        "data": [float(v) for v in plot_df['Profit/Loss']],
+                        "backgroundColor": ["#2ecc71" if val >= 0 else "#e74c3c" for val in plot_df['Profit/Loss']],
                         "borderWidth": 1
                     },
                     {
@@ -2110,7 +2159,6 @@ def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
     buffer.close()
     
     return pdf_bytes
-# ==========================================
 
 # === SIDEBAR CONFIG ===
 with st.sidebar:
