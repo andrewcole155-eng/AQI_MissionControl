@@ -1883,7 +1883,7 @@ def generate_accounting_ledger(orders, asset_index_map, api=None):
     return df_trades, df_monthly, df_fy
 
 def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
-    """Generates the PDF bytes including Long/Short P&L attribution and turnover compression charts."""
+    """Generates the PDF bytes including Long/Short P&L attribution, cumulative curves, and turnover compression."""
     import urllib.parse
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(buffer, pagesize=landscape(A4), rightMargin=20, leftMargin=20, topMargin=20, bottomMargin=20)
@@ -1979,7 +1979,7 @@ def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
         except Exception:
             pass
 
-    # --- 3. MONTHLY LONG VS. SHORT NET DOLLAR P&L CHART ---
+    # --- 3. MONTHLY LONG VS. SHORT NET DOLLAR P&L CHART (TALLER + POLISHED SCALE) ---
     if len(plot_df) >= 2 and 'Long P&L' in plot_df.columns and 'Short P&L' in plot_df.columns:
         chart_config_ls_pnl = {
             "type": "bar",
@@ -2004,7 +2004,10 @@ def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
                 "title": {"display": True, "text": "Monthly Long vs. Short P&L Attribution ($)", "fontColor": "#333333"},
                 "legend": {"position": "bottom"},
                 "scales": {
-                    "yAxes": [{"ticks": {"beginAtZero": True}, "gridLines": {"color": "#e5e5e5"}}],
+                    "yAxes": [{
+                        "ticks": {"beginAtZero": True, "maxTicksLimit": 8},
+                        "gridLines": {"color": "#e5e5e5", "zeroLineColor": "#333333", "zeroLineWidth": 1.5}
+                    }],
                     "xAxes": [{"gridLines": {"display": False}}]
                 }
             }
@@ -2012,16 +2015,83 @@ def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
         
         try:
             encoded_chart_ls_pnl = urllib.parse.quote(json.dumps(chart_config_ls_pnl))
-            img_url_ls_pnl = f"https://quickchart.io/chart?w=800&h=180&bkg=white&c={encoded_chart_ls_pnl}"
+            img_url_ls_pnl = f"https://quickchart.io/chart?w=800&h=240&bkg=white&c={encoded_chart_ls_pnl}"
             resp_ls_pnl = requests.get(img_url_ls_pnl, timeout=5)
             if resp_ls_pnl.status_code == 200:
                 img_buffer_ls_pnl = io.BytesIO(resp_ls_pnl.content)
-                elements.append(Image(img_buffer_ls_pnl, width=480, height=108))
+                elements.append(Image(img_buffer_ls_pnl, width=480, height=144))
                 elements.append(Spacer(1, 10))
         except Exception:
             pass
 
-    # --- 4. MONTHLY PROFIT/LOSS OVER TIME ($) & AVG P&L/TRADE (TURNOVER COMPRESSION) ---
+    # --- 4. CUMULATIVE LONG VS. SHORT EQUITY CURVE ($) ---
+    if len(plot_df) >= 2 and 'Long P&L' in plot_df.columns and 'Short P&L' in plot_df.columns:
+        cum_long = plot_df['Long P&L'].cumsum().round(2).tolist()
+        cum_short = plot_df['Short P&L'].cumsum().round(2).tolist()
+        cum_net = plot_df['Profit/Loss'].cumsum().round(2).tolist()
+
+        chart_config_cum = {
+            "type": "line",
+            "data": {
+                "labels": plot_df['Month'].tolist(),
+                "datasets": [
+                    {
+                        "label": "Cumulative Long P&L ($)",
+                        "data": [float(v) for v in cum_long],
+                        "borderColor": "#2ecc71",
+                        "backgroundColor": "#2ecc71",
+                        "fill": False,
+                        "borderWidth": 2,
+                        "pointRadius": 3,
+                        "lineTension": 0
+                    },
+                    {
+                        "label": "Cumulative Short P&L ($)",
+                        "data": [float(v) for v in cum_short],
+                        "borderColor": "#e74c3c",
+                        "backgroundColor": "#e74c3c",
+                        "fill": False,
+                        "borderWidth": 2,
+                        "pointRadius": 3,
+                        "lineTension": 0
+                    },
+                    {
+                        "label": "Cumulative Net P&L ($)",
+                        "data": [float(v) for v in cum_net],
+                        "borderColor": "#2c3e50",
+                        "borderDash": [5, 5],
+                        "fill": False,
+                        "borderWidth": 1.8,
+                        "pointRadius": 0,
+                        "lineTension": 0
+                    }
+                ]
+            },
+            "options": {
+                "title": {"display": True, "text": "Cumulative Long vs. Short Equity Curve ($)", "fontColor": "#333333"},
+                "legend": {"position": "bottom"},
+                "scales": {
+                    "yAxes": [{
+                        "ticks": {"beginAtZero": True},
+                        "gridLines": {"color": "#e5e5e5", "zeroLineColor": "#333333", "zeroLineWidth": 1.5}
+                    }],
+                    "xAxes": [{"gridLines": {"display": False}}]
+                }
+            }
+        }
+
+        try:
+            encoded_chart_cum = urllib.parse.quote(json.dumps(chart_config_cum))
+            img_url_cum = f"https://quickchart.io/chart?w=800&h=200&bkg=white&c={encoded_chart_cum}"
+            resp_cum = requests.get(img_url_cum, timeout=5)
+            if resp_cum.status_code == 200:
+                img_buffer_cum = io.BytesIO(resp_cum.content)
+                elements.append(Image(img_buffer_cum, width=480, height=120))
+                elements.append(Spacer(1, 10))
+        except Exception:
+            pass
+
+    # --- 5. MONTHLY PROFIT/LOSS OVER TIME ($) & AVG P&L/TRADE (TURNOVER COMPRESSION) ---
     if len(plot_df) >= 2:
         x_pnl = np.arange(len(plot_df))
         z_pnl = np.polyfit(x_pnl, plot_df['Profit/Loss'], 1)
@@ -2121,7 +2191,7 @@ def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
                 format_money(row['Entry']), format_money(row['Exit']), format_money(row['Profit/Loss'])
             ])
             
-        t_fy = Table(fy_data)
+        t_fy = Table(fy_data, repeatRows=1)
         t_fy.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#1b4f72")),
             ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
@@ -2135,7 +2205,7 @@ def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
         elements.append(t_fy)
         elements.append(Spacer(1, 20))
 
-    # --- MONTHLY SUMMARY TABLE ---
+    # --- MONTHLY SUMMARY TABLE (REPEATING HEADER ACROSS PAGE BREAKS) ---
     elements.append(Paragraph("Monthly Summary", styles['Heading2']))
     summary_data = [df_monthly.columns.tolist()]
     for _, row in df_monthly.iterrows():
@@ -2150,7 +2220,7 @@ def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
             format_money(row['Profit/Loss']), format_money(row['Avg P&L/Trade'])
         ])
         
-    t_summary = Table(summary_data)
+    t_summary = Table(summary_data, repeatRows=1)
     t_summary.setStyle(TableStyle([
         ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#2c3e50")),
         ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
