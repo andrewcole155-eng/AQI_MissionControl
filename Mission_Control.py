@@ -1703,7 +1703,7 @@ def generate_accounting_ledger(orders, asset_index_map, api=None):
     if api:
         try:
             until_dt = None
-            for _ in range(100): # Allow up to 10,000 activities total
+            for _ in range(100):  # Allow up to 10,000 activities total
                 kwargs = {'direction': 'desc', 'page_size': 100}
                 if until_dt:
                     kwargs['until'] = until_dt
@@ -1726,28 +1726,21 @@ def generate_accounting_ledger(orders, asset_index_map, api=None):
                     fy_l = f"FY{str(fy_yr)[-2:]}"
                     m_l = dt.strftime('%b-%y')
                     
-                    # Identify Dividends
                     if act_type == 'DIV' or 'dividend' in desc:
                         if net_amt >= 0:
-                            # Standard positive cash dividend
                             div_map_fy[fy_l] = div_map_fy.get(fy_l, 0.0) + net_amt
                             div_map_m[m_l] = div_map_m.get(m_l, 0.0) + net_amt
                         else:
-                            # Re-route negative short dividend debits (Payments in Lieu) to fees/borrow costs
                             fee_map_fy[fy_l] = fee_map_fy.get(fy_l, 0.0) + abs(net_amt)
                             fee_map_m[m_l] = fee_map_m.get(m_l, 0.0) + abs(net_amt)
-                    
-                    # Identify Fees (CAT, REG, or anything with 'fee' in the description)
                     elif act_type in ['FEE', 'TRANS'] or 'fee' in desc:
-                        fee_amt = abs(net_amt)  # Convert negative fee to positive display value
+                        fee_amt = abs(net_amt)
                         fee_map_fy[fy_l] = fee_map_fy.get(fy_l, 0.0) + fee_amt
                         fee_map_m[m_l] = fee_map_m.get(m_l, 0.0) + fee_amt
                 
-                # If Alpaca returns less than a full page, we've hit the very end of your account history
                 if len(batch) < 100:
                     break
                 
-                # Time-based pagination: Find the date of the very last item in this batch, and search before it next loop
                 last_date_str = getattr(batch[-1], 'date', getattr(batch[-1], 'transaction_time', ''))
                 if last_date_str:
                     until_dt = pd.to_datetime(last_date_str, utc=True).strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -1802,7 +1795,7 @@ def generate_accounting_ledger(orders, asset_index_map, api=None):
         }
         df_fy = pd.concat([df_fy, pd.DataFrame([fy_totals])], ignore_index=True)
 
-    # 2. Generate Monthly Summary
+    # 2. Generate Monthly Summary (Now with Long P&L, Short P&L, and Avg P&L/Trade)
     if not df_trades.empty:
         df_trades['Month'] = df_trades['_raw_exit_dt'].dt.strftime('%b-%y')
         all_months = set(df_trades['Month'].unique().tolist() + list(div_map_m.keys()) + list(fee_map_m.keys()))
@@ -1812,55 +1805,75 @@ def generate_accounting_ledger(orders, asset_index_map, api=None):
     monthly_data = []
     for m_str in sorted(list(all_months), key=lambda x: pd.to_datetime(x, format='%b-%y')):
         group = df_trades[df_trades['Month'] == m_str] if not df_trades.empty else pd.DataFrame()
-        longs_cnt = len(group[group['TRADE TYPE'] == 'LONG']) if not group.empty else 0
-        shorts_cnt = len(group[group['TRADE TYPE'] == 'SHORT']) if not group.empty else 0
+        long_group = group[group['TRADE TYPE'] == 'LONG'] if not group.empty else pd.DataFrame()
+        short_group = group[group['TRADE TYPE'] == 'SHORT'] if not group.empty else pd.DataFrame()
+
+        longs_cnt = len(long_group)
+        shorts_cnt = len(short_group)
         tot_cnt = longs_cnt + shorts_cnt
+
+        long_pnl = long_group['Profit/loss ($) (incl Commision)'].sum() if not long_group.empty else 0.0
+        short_pnl = short_group['Profit/loss ($) (incl Commision)'].sum() if not short_group.empty else 0.0
         entry_tot = group['Entry ($)'].sum() if not group.empty else 0.0
         exit_tot = group['Exit ($)'].sum() if not group.empty else 0.0
-        pnl_tot = group['Profit/loss ($) (incl Commision)'].sum() if not group.empty else 0.0
+        pnl_tot = long_pnl + short_pnl
         
         div_tot = div_map_m.get(m_str, 0.0)
         fee_tot = fee_map_m.get(m_str, 0.0)
         net_pnl = pnl_tot + div_tot - fee_tot
+        avg_pnl_per_trade = (net_pnl / tot_cnt) if tot_cnt > 0 else 0.0
         
         monthly_data.append({
             'Month': m_str,
             'Long Trades': int(longs_cnt),
             'Short Trades': int(shorts_cnt),
             'Total Trades': int(tot_cnt),
+            'Long P&L': round(long_pnl, 2),
+            'Short P&L': round(short_pnl, 2),
             'Dividends': round(div_tot, 2),
             'Fees': round(fee_tot, 2),
             'Entry': round(entry_tot, 2),
             'Exit': round(exit_tot, 2),
             'Profit/Loss': round(net_pnl, 2),
+            'Avg P&L/Trade': round(avg_pnl_per_trade, 2),
             '_raw_period': pd.to_datetime(m_str, format='%b-%y')
         })
     
     df_monthly = pd.DataFrame(monthly_data).sort_values('_raw_period').drop(columns=['_raw_period']) if monthly_data else pd.DataFrame()
     
     if not df_monthly.empty:
+        total_trades_sum = df_monthly['Total Trades'].sum()
+        total_net_pnl_sum = df_monthly['Profit/Loss'].sum()
+        weighted_avg_pnl = round(total_net_pnl_sum / total_trades_sum, 2) if total_trades_sum > 0 else 0.0
+
         avg_row = {
             'Month': 'Avg',
             'Long Trades': round(df_monthly['Long Trades'].mean(), 1),
             'Short Trades': round(df_monthly['Short Trades'].mean(), 1),
             'Total Trades': round(df_monthly['Total Trades'].mean(), 1),
+            'Long P&L': round(df_monthly['Long P&L'].mean(), 2),
+            'Short P&L': round(df_monthly['Short P&L'].mean(), 2),
             'Dividends': round(df_monthly['Dividends'].mean(), 2),
             'Fees': round(df_monthly['Fees'].mean(), 2),
             'Entry': round(df_monthly['Entry'].mean(), 2),
             'Exit': round(df_monthly['Exit'].mean(), 2),
-            'Profit/Loss': round(df_monthly['Profit/Loss'].mean(), 2)
+            'Profit/Loss': round(df_monthly['Profit/Loss'].mean(), 2),
+            'Avg P&L/Trade': round(df_monthly['Avg P&L/Trade'].mean(), 2)
         }
         
         totals_row = {
             'Month': 'Total',
             'Long Trades': df_monthly['Long Trades'].sum(),
             'Short Trades': df_monthly['Short Trades'].sum(),
-            'Total Trades': df_monthly['Total Trades'].sum(),
+            'Total Trades': total_trades_sum,
+            'Long P&L': round(df_monthly['Long P&L'].sum(), 2),
+            'Short P&L': round(df_monthly['Short P&L'].sum(), 2),
             'Dividends': round(df_monthly['Dividends'].sum(), 2),
             'Fees': round(df_monthly['Fees'].sum(), 2),
             'Entry': round(df_monthly['Entry'].sum(), 2),
             'Exit': round(df_monthly['Exit'].sum(), 2),
-            'Profit/Loss': round(df_monthly['Profit/Loss'].sum(), 2)
+            'Profit/Loss': round(total_net_pnl_sum, 2),
+            'Avg P&L/Trade': weighted_avg_pnl
         }
         df_monthly = pd.concat([df_monthly, pd.DataFrame([totals_row, avg_row])], ignore_index=True)
         
@@ -1870,7 +1883,7 @@ def generate_accounting_ledger(orders, asset_index_map, api=None):
     return df_trades, df_monthly, df_fy
 
 def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
-    """Generates the PDF bytes including Dividends and Fees columns in summary tables."""
+    """Generates the PDF bytes including Long/Short P&L attribution and turnover compression charts."""
     import urllib.parse
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(buffer, pagesize=landscape(A4), rightMargin=20, leftMargin=20, topMargin=20, bottomMargin=20)
@@ -1966,12 +1979,55 @@ def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
         except Exception:
             pass
 
-    # --- 3. MONTHLY PROFIT/LOSS OVER TIME CHART ---
+    # --- 3. MONTHLY LONG VS. SHORT NET DOLLAR P&L CHART ---
+    if len(plot_df) >= 2 and 'Long P&L' in plot_df.columns and 'Short P&L' in plot_df.columns:
+        chart_config_ls_pnl = {
+            "type": "bar",
+            "data": {
+                "labels": plot_df['Month'].tolist(),
+                "datasets": [
+                    {
+                        "label": "Long P&L ($)",
+                        "data": [float(v) for v in plot_df['Long P&L']],
+                        "backgroundColor": "#2ecc71",
+                        "borderWidth": 1
+                    },
+                    {
+                        "label": "Short P&L ($)",
+                        "data": [float(v) for v in plot_df['Short P&L']],
+                        "backgroundColor": "#e74c3c",
+                        "borderWidth": 1
+                    }
+                ]
+            },
+            "options": {
+                "title": {"display": True, "text": "Monthly Long vs. Short P&L Attribution ($)", "fontColor": "#333333"},
+                "legend": {"position": "bottom"},
+                "scales": {
+                    "yAxes": [{"ticks": {"beginAtZero": True}, "gridLines": {"color": "#e5e5e5"}}],
+                    "xAxes": [{"gridLines": {"display": False}}]
+                }
+            }
+        }
+        
+        try:
+            encoded_chart_ls_pnl = urllib.parse.quote(json.dumps(chart_config_ls_pnl))
+            img_url_ls_pnl = f"https://quickchart.io/chart?w=800&h=180&bkg=white&c={encoded_chart_ls_pnl}"
+            resp_ls_pnl = requests.get(img_url_ls_pnl, timeout=5)
+            if resp_ls_pnl.status_code == 200:
+                img_buffer_ls_pnl = io.BytesIO(resp_ls_pnl.content)
+                elements.append(Image(img_buffer_ls_pnl, width=480, height=108))
+                elements.append(Spacer(1, 10))
+        except Exception:
+            pass
+
+    # --- 4. MONTHLY PROFIT/LOSS OVER TIME ($) & AVG P&L/TRADE (TURNOVER COMPRESSION) ---
     if len(plot_df) >= 2:
         x_pnl = np.arange(len(plot_df))
         z_pnl = np.polyfit(x_pnl, plot_df['Profit/Loss'], 1)
         p_pnl = np.poly1d(z_pnl)
         trend_pnl = p_pnl(x_pnl).tolist()
+        avg_pnl_series = [float(v) for v in plot_df['Avg P&L/Trade']] if 'Avg P&L/Trade' in plot_df.columns else [0.0] * len(plot_df)
         
         chart_config_pnl = {
             "type": "bar",
@@ -1982,7 +2038,8 @@ def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
                         "label": "Monthly P&L ($)",
                         "data": [float(v) for v in plot_df['Profit/Loss']],
                         "backgroundColor": ["#2ecc71" if val >= 0 else "#e74c3c" for val in plot_df['Profit/Loss']],
-                        "borderWidth": 1
+                        "borderWidth": 1,
+                        "yAxisID": "y-pnl"
                     },
                     {
                         "label": "Linear (Trend)",
@@ -1993,14 +2050,45 @@ def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
                         "fill": False,
                         "borderWidth": 1.5,
                         "pointRadius": 0,
-                        "lineTension": 0
+                        "lineTension": 0,
+                        "yAxisID": "y-pnl"
+                    },
+                    {
+                        "label": "Avg P&L / Trade ($)",
+                        "data": avg_pnl_series,
+                        "type": "line",
+                        "borderColor": "#569cd6",
+                        "backgroundColor": "#569cd6",
+                        "fill": False,
+                        "borderWidth": 2,
+                        "pointRadius": 3,
+                        "lineTension": 0,
+                        "yAxisID": "y-avg"
                     }
                 ]
             },
             "options": {
-                "title": {"display": True, "text": "Monthly Profit/Loss Over Time ($)", "fontColor": "#333333"},
+                "title": {"display": True, "text": "Monthly Net P&L ($) vs. Avg P&L per Trade (Turnover Compression)", "fontColor": "#333333"},
                 "legend": {"position": "bottom"},
-                "scales": {"yAxes": [{"ticks": {"beginAtZero": True}, "gridLines": {"color": "#e5e5e5"}}], "xAxes": [{"gridLines": {"display": False}}]}
+                "scales": {
+                    "yAxes": [
+                        {
+                            "id": "y-pnl",
+                            "position": "left",
+                            "ticks": {"beginAtZero": True},
+                            "gridLines": {"color": "#e5e5e5"},
+                            "scaleLabel": {"display": True, "labelString": "Total Net P&L ($)"}
+                        },
+                        {
+                            "id": "y-avg",
+                            "position": "right",
+                            "ticks": {"beginAtZero": True},
+                            "gridLines": {"display": False},
+                            "scaleLabel": {"display": True, "labelString": "Avg P&L / Trade ($)"}
+                        }
+                    ],
+                    "xAxes": [{"gridLines": {"display": False}}]
+                }
             }
         }
         
@@ -2056,8 +2144,10 @@ def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
             f"{row['Long Trades']:.0f}" if isinstance(row['Long Trades'], (int, float)) else row['Long Trades'], 
             f"{row['Short Trades']:.0f}" if isinstance(row['Short Trades'], (int, float)) else row['Short Trades'], 
             f"{row['Total Trades']:.0f}" if isinstance(row['Total Trades'], (int, float)) else row['Total Trades'], 
+            format_money(row['Long P&L']), format_money(row['Short P&L']),
             format_money(row['Dividends']), format_money(row['Fees']),
-            format_money(row['Entry']), format_money(row['Exit']), format_money(row['Profit/Loss'])
+            format_money(row['Entry']), format_money(row['Exit']),
+            format_money(row['Profit/Loss']), format_money(row['Avg P&L/Trade'])
         ])
         
     t_summary = Table(summary_data)
@@ -2066,6 +2156,7 @@ def build_pdf_report(df_trades, df_monthly, df_fy, positions=None):
         ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
         ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
         ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('FONTSIZE', (0, 0), (-1, -1), 7.5),
         ('BOTTOMPADDING', (0, 0), (-1, 0), 6),
         ('BACKGROUND', (0, -2), (-1, -2), colors.HexColor("#eef8e5")),
         ('FONTNAME', (0, -2), (-1, -2), 'Helvetica-Bold'),
