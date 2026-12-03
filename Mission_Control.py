@@ -70,7 +70,10 @@ GA_STATIC_DEFAULTS = {
     "STAGNATION_DAYS": 7,
     "DEGRADED_HIGH_VOL_CONF_GATE": 0.55,
     "OPPOSITE_SIGNAL_EXIT_CONF": 0.55,
-    "KELLY_MULT_MAX": 1.50,
+    "KELLY_MULT_MAX": 1.35,
+    "LONG_CONF_GATE": 0.40,
+    "BEAR_LONG_CONF_GATE": 0.40,
+    "LONG_CAPITAL_WEIGHT": 1.00,
     "CFC_TRAIL_GAIN": 0.00,
     "CFC_TAU_SCALE": 1.00,
     "CFC_VOL_SENS": 0.00,
@@ -522,8 +525,11 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
             wr = (wins / recent_trades) * 100.0 if recent_trades > 0 else 0.0
             
             mean_pnl = recent_group['PnL (%)'].mean()
-            std_pnl = recent_group['PnL (%)'].std()
-            ir = (mean_pnl / std_pnl) * (50 ** 0.5) if std_pnl > 0 else 0.0
+            std_pnl = recent_group['PnL (%)'].std(ddof=1) if recent_trades > 1 else 0.0
+            if pd.notna(std_pnl) and std_pnl > 1e-9:
+                ir = float((mean_pnl / std_pnl) * ((252.0 / 5.0) ** 0.5))
+            else:
+                ir = 10.0 if mean_pnl > 0 else (-10.0 if mean_pnl < 0 else 0.0)
             
             live_metrics[t] = {
                 'Live WR': wr,
@@ -543,7 +549,6 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
     json_signals = bot_state.get("tickers", bot_state.get("signals", {}))
     action_map = {0: "HOLD", 1: "LONG", 2: "SHORT", 3: "CLOSE"}
 
-    # ---> NEW: Deep Recursive Search to find the threshold no matter what the key is named <---
     def _find_threshold(d):
         if not isinstance(d, dict): return None
         for k, v in d.items():
@@ -557,6 +562,10 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
 
     for ticker, data in json_signals.items():
         if isinstance(data, dict):
+            meta_blk = data.get("canonical_signal", {}).get("metadata", {})
+            if not isinstance(meta_blk, dict):
+                meta_blk = {}
+
             raw_action = data.get("action", 0)
             if isinstance(raw_action, str):
                 try: raw_action = int(raw_action)
@@ -586,37 +595,58 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                 watchlist.append({"Ticker": ticker, "Conf": f"{conf_val:.1f}%", "Status": tag})
 
             if "base_ir" in data:
-                base_ir = data.get("base_ir", 0.0)
-                base_wr = data.get("base_wr", 0.0) * 100.0
+                base_ir = float(data.get("base_ir", 0.0))
+                base_wr = float(data.get("base_wr", 0.0)) * 100.0
                 base_mdd = data.get("base_mdd_days", 0)
 
-                payload_live_ir = data.get("live_ir")
+                payload_live_ir = data.get("live_ir", meta_blk.get("live_ir"))
                 live_ir = float(payload_live_ir) if payload_live_ir is not None else live_metrics.get(ticker, {}).get('Live IR', 0.0)
                 
                 live_wr = live_metrics.get(ticker, {}).get('Live WR', 0.0)
                 live_trades = live_metrics.get(ticker, {}).get('Trades', 0)
                 total_trades = live_metrics.get(ticker, {}).get('Total Trades', 0)
 
+                # Fall back to backend Neo4j trade count/WR if df_ex is empty for this ticker
+                if live_trades == 0 and data.get("live_trades") is not None:
+                    live_trades = int(data.get("live_trades", 0))
+                    total_trades = max(total_trades, live_trades)
+                if live_wr == 0.0 and data.get("live_wr") is not None:
+                    live_wr = float(data.get("live_wr", 0.0)) * 100.0
+
                 mdd_val = data.get("mdd_days", 0)
-                readiness_status = data.get("readiness_status", "UNKNOWN")
+                readiness_status = str(
+                    data.get("readiness_status")
+                    or meta_blk.get("readiness_status")
+                    or "UNKNOWN"
+                ).strip().upper()
+                payload_lifecycle = str(
+                    data.get("lifecycle_phase")
+                    or meta_blk.get("lifecycle_phase")
+                    or ""
+                ).strip().upper()
 
                 # --- FRONTEND EMPIRICAL OVERRIDE ---
-                if live_trades >= 15 and live_ir >= 1.0:
+                if live_trades >= 15 and live_ir >= 1.0 and readiness_status != "SUSPENDED_EARNINGS":
                     readiness_status = "READY"
 
-                # --- FIX: Respect Backend Readiness & Empirical Override Flags ---
-                if readiness_status == "SUSPENDED_BASE_EDGE" or (base_ir <= 0.0 and readiness_status not in ["READY", "SUSPENDED_EARNINGS"]):
-                    status_clean = "🔴 QUARANTINED (Negative Base Edge)"
-                    decay_val = 0.0
-                    lifecycle_stage = "🔴 HALTED"
-                # ---> NEW: Explicitly catch the Earnings Shield <---
-                elif readiness_status == "SUSPENDED_EARNINGS":
+                # --- Respect Backend Readiness, Abort Kill-Switch & Empirical Override Flags ---
+                if readiness_status == "SUSPENDED_EARNINGS":
                     status_clean = "🟡 QUARANTINED (EARNINGS SHIELD)"
                     decay_val = 1.0
                     lifecycle_stage = "🛡️ HALTED (Corporate Action)"
+                elif readiness_status == "SUSPENDED_BASE_EDGE" or (
+                    base_ir <= 0.0 and readiness_status not in ["READY", "SUSPENDED_EARNINGS", "ABORTED"]
+                ):
+                    status_clean = "🔴 QUARANTINED (Negative Base Edge)"
+                    decay_val = 0.0
+                    lifecycle_stage = "🔴 HALTED"
+                elif readiness_status == "ABORTED" or payload_lifecycle == "ABORTED":
+                    status_clean = "🔴 ABORTED (Critical Early Failure)"
+                    decay_val = 1.0
+                    lifecycle_stage = "🔴 HALTED"
                 elif readiness_status == "READY" and base_ir <= 0.0:
                     status_clean = "🟢 OPTIMAL (Empirical Override)"
-                    decay_val = 1.0 # Bypass decay penalty
+                    decay_val = 1.0
                     lifecycle_stage = "🟢 ACTIVE (Production)"
                 else:
                     if live_trades >= 5 and base_ir > 0:
@@ -625,11 +655,16 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                         decay_val = 1.0 
 
                     if live_trades >= 5:
-                        if decay_val >= 0.7: status_clean = "🟢 OPTIMAL"
-                        elif decay_val >= 0.4: status_clean = "🟡 STABLE"
-                        else: status_clean = "🔴 DEGRADED"
+                        if live_ir < 0.0:
+                            status_clean = "🔴 DEGRADED"
+                        elif decay_val >= 0.7:
+                            status_clean = "🟢 OPTIMAL"
+                        elif decay_val >= 0.4:
+                            status_clean = "🟡 STABLE"
+                        else:
+                            status_clean = "🔴 DEGRADED"
                     else:
-                        if live_trades >= 2 and live_ir < -3.0:
+                        if 2 <= live_trades < 5 and (live_ir < -3.0 or (live_trades >= 3 and live_wr == 0.0 and live_ir < 0.0)):
                             status_clean = "🔴 ABORTED (Critical Early Failure)"
                         else:
                             status_clean = "🟢 OPTIMAL (Warming Up)"
@@ -643,17 +678,11 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                     elif "ABORTED" in status_clean:
                         lifecycle_stage = "🔴 HALTED"
 
-                # ---> ROBUST CI/CD & SHADOW EXTRACTION <---
-                mmd_drift = data.get("drift_status", 0.0)
-                model_cfg = data.get("canonical_signal", {}).get("model_config", {})
-                tearsheet_cfg = data.get("tearsheet_metrics", {})
-
-                # ---> ROBUST CI/CD & HIGH-BETA MMD THRESHOLD CALIBRATION <---
+                # --- ROBUST CI/CD & HIGH-BETA MMD THRESHOLD CALIBRATION ---
                 mmd_drift = float(data.get("drift_status", 0.0))
                 model_cfg = data.get("canonical_signal", {}).get("model_config", {})
                 tearsheet_cfg = data.get("tearsheet_metrics", {})
 
-                # High-Beta Calibration: Scale MMD limit by asset ATR (floor 0.35 for high-beta fleet)
                 extracted_limit = _find_threshold(data)
                 volatility_scaled_limit = float(np.clip(current_atr * 6.5, 0.35, 0.50))
                 if extracted_limit is None or extracted_limit <= 0.10:
@@ -661,19 +690,17 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                 else:
                     dynamic_mmd_limit = max(float(extracted_limit), volatility_scaled_limit)
 
-                # Extract PSR score with hierarchical fallback
                 psr_score = data.get("psr_score", 
                             model_cfg.get("psr_score", 
                             tearsheet_cfg.get("psr_score", 0.0)))
 
-                # Extract deployment status with hierarchical fallback
                 deployment = data.get("deployment_status", 
                              data.get("lifecycle_stage", 
                              model_cfg.get("deployment_status", 
                              tearsheet_cfg.get("deployment_status", "PRODUCTION_DEPLOYED"))))
 
-                # Ensure models that failed promotion correctly track as SHADOW
-                if (base_ir <= 0.0 and readiness_status != "READY") or "SHADOW" in str(deployment).upper():
+                # Ensure models that failed base-edge promotion track as SHADOW (keep ABORTED in PROD HALTED)
+                if (base_ir <= 0.0 and readiness_status not in ["READY", "ABORTED"]) or "SHADOW" in str(deployment).upper():
                     deployment = "SHADOW_DEPLOYED"
                     if lifecycle_stage == "🔴 HALTED":
                         lifecycle_stage = "🛡️ SHADOW (Quarantined)"
@@ -691,7 +718,7 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                     "Trades": live_trades,
                     "Total Trades": total_trades,
                     "MMD": mmd_drift,
-                    "MMD Threshold": float(dynamic_mmd_limit),  # <--- Cleanly extracted
+                    "MMD Threshold": float(dynamic_mmd_limit),
                     "PSR": psr_score,
                     "Deployment": deployment
                 }
@@ -4349,10 +4376,15 @@ with tab6:
 
         # --- 3. MODEL CARDS (ORGANIZED BY LIFECYCLE SEVERITY) ---
         st.markdown("### 📋 Asset Lifecycle Dossiers")
-        sorted_health = sorted(
-            filtered_health.items(),
-            key=lambda x: (0 if 'DEGRADED' in x[1].get('Status', '') else (1 if 'QUARANTINED' in x[1].get('Status', '') else 2))
-        )
+        def _severity_rank(item):
+            s = str(item[1].get('Status', ''))
+            if 'ABORTED' in s: return 0
+            if 'DEGRADED' in s: return 1
+            if 'QUARANTINED' in s: return 2
+            if 'STABLE' in s: return 3
+            return 4
+
+        sorted_health = sorted(filtered_health.items(), key=_severity_rank)
 
         html_output = ""
         for ticker, profile in sorted_health:
