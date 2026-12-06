@@ -71,8 +71,8 @@ GA_STATIC_DEFAULTS = {
     "DEGRADED_HIGH_VOL_CONF_GATE": 0.55,
     "OPPOSITE_SIGNAL_EXIT_CONF": 0.55,
     "KELLY_MULT_MAX": 1.35,
-    "LONG_CONF_GATE": 0.40,
-    "BEAR_LONG_CONF_GATE": 0.40,
+    "LONG_CONF_GATE": 0.45,
+    "BEAR_LONG_CONF_GATE": 0.45,
     "LONG_CAPITAL_WEIGHT": 1.00,
     "CFC_TRAIL_GAIN": 0.00,
     "CFC_TAU_SCALE": 1.00,
@@ -80,7 +80,7 @@ GA_STATIC_DEFAULTS = {
     "CFC_MOM_SENS": 0.00,
 }
 
-TIER2_SLEEVE_TICKERS = {"SGOV", "USFR"}
+TIER2_SLEEVE_TICKERS = {"SGOV", "USFR", "VTIP"}
 
 # === STYLING ===
 st.markdown("""
@@ -575,11 +575,17 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
 
             raw_conf = data.get("confidence_score", data.get("confidence", 0.0))
             conf_val = raw_conf * 100.0
+            is_probation = bool(
+                data.get("probation_high_conviction")
+                or meta_blk.get("probation_high_conviction", False)
+            )
             applied_conf_floor = float(
                 data.get("applied_confidence_threshold")
                 or meta_blk.get("applied_confidence_threshold")
-                or 0.40
+                or 0.45
             )
+            if is_probation:
+                applied_conf_floor = max(applied_conf_floor, 0.58)
             sig_text = data.get("signal", "HOLD (Unknown)")
             mapped_action = action_map.get(raw_action, "HOLD")
             current_atr = data.get("atr_norm", 0.03)
@@ -607,19 +613,22 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                 base_wr = float(data.get("base_wr", 0.0)) * 100.0
                 base_mdd = data.get("base_mdd_days", 0)
 
+                # Keep live_ir, live_wr, and live_trades on the EXACT same post-retrain window
+                # (prevents mixing post-retrain live_ir=0.00 with all-time df_ex trade counts)
                 payload_live_ir = data.get("live_ir", meta_blk.get("live_ir"))
-                live_ir = float(payload_live_ir) if payload_live_ir is not None else live_metrics.get(ticker, {}).get('Live IR', 0.0)
-                
-                live_wr = live_metrics.get(ticker, {}).get('Live WR', 0.0)
-                live_trades = live_metrics.get(ticker, {}).get('Trades', 0)
+                payload_live_wr = data.get("live_wr", meta_blk.get("live_wr"))
+                payload_live_trades = data.get("live_trades", meta_blk.get("live_trades"))
                 total_trades = live_metrics.get(ticker, {}).get('Total Trades', 0)
 
-                # Fall back to backend Neo4j trade count/WR if df_ex is empty for this ticker
-                if live_trades == 0 and data.get("live_trades") is not None:
-                    live_trades = int(data.get("live_trades", 0))
+                if payload_live_trades is not None:
+                    live_trades = int(payload_live_trades)
+                    live_ir = float(payload_live_ir) if payload_live_ir is not None else 0.0
+                    live_wr = float(payload_live_wr) * 100.0 if payload_live_wr is not None else 0.0
                     total_trades = max(total_trades, live_trades)
-                if live_wr == 0.0 and data.get("live_wr") is not None:
-                    live_wr = float(data.get("live_wr", 0.0)) * 100.0
+                else:
+                    live_ir = float(payload_live_ir) if payload_live_ir is not None else live_metrics.get(ticker, {}).get('Live IR', 0.0)
+                    live_wr = live_metrics.get(ticker, {}).get('Live WR', 0.0)
+                    live_trades = live_metrics.get(ticker, {}).get('Trades', 0)
 
                 mdd_val = data.get("mdd_days", 0)
                 readiness_status = str(
@@ -637,11 +646,15 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                 if live_trades >= 15 and live_ir >= 1.0 and readiness_status != "SUSPENDED_EARNINGS":
                     readiness_status = "READY"
 
-                # --- Respect Backend Readiness, Abort Kill-Switch & Empirical Override Flags ---
+                # --- Respect Backend Readiness, Probation, Abort Kill-Switch & Empirical Override ---
                 if readiness_status == "SUSPENDED_EARNINGS":
                     status_clean = "🟡 QUARANTINED (EARNINGS SHIELD)"
                     decay_val = 1.0
                     lifecycle_stage = "🛡️ HALTED (Corporate Action)"
+                elif readiness_status in ("FAILED_VALIDATION", "OFFLINE"):
+                    status_clean = f"🔴 HALTED ({readiness_status})"
+                    decay_val = 0.0
+                    lifecycle_stage = "🔴 HALTED"
                 elif readiness_status == "SUSPENDED_BASE_EDGE" or (
                     base_ir <= 0.0 and readiness_status not in ["READY", "SUSPENDED_EARNINGS", "ABORTED"]
                 ):
@@ -652,6 +665,10 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                     status_clean = "🔴 ABORTED (Critical Early Failure)"
                     decay_val = 1.0
                     lifecycle_stage = "🔴 HALTED"
+                elif readiness_status == "READY" and is_probation and live_trades < 5:
+                    status_clean = f"🟡 PROBATIONARY ({applied_conf_floor*100:.0f}% Floor)"
+                    decay_val = 1.0
+                    lifecycle_stage = "🟡 PROBATION (Warming Up)"
                 elif readiness_status == "READY" and base_ir <= 0.0:
                     status_clean = "🟢 OPTIMAL (Empirical Override)"
                     decay_val = 1.0
@@ -660,7 +677,7 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                     if live_trades >= 5 and base_ir > 0:
                         decay_val = live_ir / base_ir
                     else:
-                        decay_val = 1.0 
+                        decay_val = 1.0
 
                     if live_trades >= 5:
                         if live_ir < 0.0:
@@ -676,7 +693,7 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                             status_clean = "🔴 ABORTED (Critical Early Failure)"
                         else:
                             status_clean = "🟢 OPTIMAL (Warming Up)"
-                    
+
                     if "OPTIMAL" in status_clean:
                         lifecycle_stage = "🟢 ACTIVE (Production)"
                     elif "STABLE" in status_clean:
@@ -2839,11 +2856,11 @@ with tab1:
         fig_conf.update_traces(textposition='inside', textfont_size=14, textfont_color='white')
         fig_conf.update_layout(height=150, margin=dict(l=0, r=0, t=10, b=10), xaxis_title=None, yaxis_title="Confidence %", plot_bgcolor='rgba(0,0,0,0)', paper_bgcolor='rgba(0,0,0,0)', font={'color': '#cccccc'}, yaxis=dict(showgrid=True, gridcolor='#333'), xaxis=dict(showgrid=False, categoryorder='total descending'))
         
-        active_conf_floor = max((d.get("ConfFloor", 40.0) for d in conviction_data.values()), default=40.0)
+        active_conf_floor = max((d.get("ConfFloor", 45.0) for d in conviction_data.values()), default=45.0)
         fig_conf.add_hline(
             y=active_conf_floor,
             line_dash="dash",
-            line_color="#ff9800" if active_conf_floor > 40.0 else "#cccccc",
+            line_color="#ff9800" if active_conf_floor > 45.0 else "#cccccc",
             annotation_text=f"Active Floor: {active_conf_floor:.0f}%",
             annotation_position="top right"
         )
@@ -4323,7 +4340,11 @@ with tab6:
 
         # --- 1. EXECUTIVE FLEET SUMMARY METRICS ---
         total_models = len(filtered_health)
-        active_prod = sum(1 for m in filtered_health.values() if "OPTIMAL" in m.get('Status', '') or "ACTIVE" in m.get('Lifecycle', ''))
+        active_prod = sum(
+            1 for m in filtered_health.values()
+            if any(tok in m.get('Status', '') for tok in ("OPTIMAL", "PROBATIONARY"))
+            or "ACTIVE" in m.get('Lifecycle', '')
+        )
         quarantined = sum(1 for m in filtered_health.values() if "QUARANTINED" in m.get('Status', '') or "HALTED" in m.get('Lifecycle', ''))
         shadow_count = sum(1 for m in filtered_health.values() if m.get('Deployment') == "SHADOW_DEPLOYED" or "SHADOW" in m.get('Lifecycle', ''))
         
@@ -4492,7 +4513,7 @@ with tab6:
 
             # Status styling
             if 'OPTIMAL' in status: status_color = '#00ff41'
-            elif 'STABLE' in status: status_color = '#569cd6'
+            elif 'STABLE' in status or 'PROBATIONARY' in status: status_color = '#569cd6'
             elif 'DEGRADED' in status: status_color = '#ffb000'
             else: status_color = '#ff4b4b'
 
