@@ -728,11 +728,10 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                              model_cfg.get("deployment_status", 
                              tearsheet_cfg.get("deployment_status", "PRODUCTION_DEPLOYED"))))
 
-                # Ensure models that failed base-edge promotion track as SHADOW (keep ABORTED in PROD HALTED)
-                if (base_ir <= 0.0 and readiness_status not in ["READY", "ABORTED"]) or "SHADOW" in str(deployment).upper():
-                    deployment = "SHADOW_DEPLOYED"
-                    if lifecycle_stage == "🔴 HALTED":
-                        lifecycle_stage = "🛡️ SHADOW (Quarantined)"
+                # 2-State Canary Gate: Map failed base-edge models to QUARANTINED_CASH (no Shadow Fleet)
+                if readiness_status == "SUSPENDED_BASE_EDGE" or str(deployment).upper() == "QUARANTINED_CASH":
+                    deployment = "QUARANTINED_CASH"
+                    lifecycle_stage = "🛑 CASH-HOLD QUARANTINE"
 
                 model_health[ticker] = {
                     "Status": status_clean,
@@ -1080,7 +1079,7 @@ def create_scorecard_df(metrics_all, hit_rate_all, trades_all, metrics_90d, hit_
     def eval_verdict(metric_name, val):
         if val is None: return "TBD"
         if "Deflated Sharpe" in metric_name or "Probabilistic Sharpe" in metric_name:
-            return "🏆 Elite" if val >= 0.75 else ("✅ Target" if val >= 0.35 else "⚠️ Weak")
+            return "🏆 Elite" if val >= 0.75 else ("✅ Target" if val >= 0.65 else "⚠️ Weak")
         elif "Multivariate Drift" in metric_name:
             return "🛡️ Safe" if val <= dynamic_fleet_limit else ("⚠️ Monitor" if val <= dynamic_fleet_limit * 1.5 else "🚨 Drift")
         elif "Total Cumulative Return" in metric_name:
@@ -1189,7 +1188,7 @@ def create_scorecard_df(metrics_all, hit_rate_all, trades_all, metrics_90d, hit_
 
     data = [
         # === INSTITUTIONAL ALLOCATOR METRICS ===
-        {"METRIC": "Canary PSR (Probabilistic Sharpe)", "TARGET": "> 35.0% (Walk-Forward Canary Gate Hurdle)", "LIFETIME": psr_display, "VERDICT_ALL": eval_verdict("Probabilistic Sharpe", avg_psr), "90D": "N/A", "VERDICT_90D": "N/A", "28D": "N/A", "VERDICT_28D": "N/A"},
+        {"METRIC": "Canary PSR (Probabilistic Sharpe)", "TARGET": "> 65.0% (Walk-Forward Canary Gate Hurdle)", "LIFETIME": psr_display, "VERDICT_ALL": eval_verdict("Probabilistic Sharpe", avg_psr), "90D": "N/A", "VERDICT_90D": "N/A", "28D": "N/A", "VERDICT_28D": "N/A"},
         {"METRIC": "Multivariate Drift (MMD)", "TARGET": f"< {dynamic_fleet_limit:.4f} (Dynamically Calibrated).", "LIFETIME": mmd_display, "VERDICT_ALL": eval_verdict("Multivariate Drift", avg_mmd), "90D": "N/A", "VERDICT_90D": "N/A", "28D": "N/A", "VERDICT_28D": "N/A"},
         {"METRIC": "Market Beta (β) to S&P 500", "TARGET": "-0.10 < β < 0.10. Pure, uncorrelated alpha.", "LIFETIME": f"{beta_all:.2f}", "VERDICT_ALL": eval_verdict("Market Beta", beta_all), "90D": f"{beta_90:.2f}", "VERDICT_90D": eval_verdict("Market Beta", beta_90), "28D": f"{beta_28:.2f}", "VERDICT_28D": eval_verdict("Market Beta", beta_28)},
         {"METRIC": "Minimum Track Record Length", "TARGET": "> 12m Emerging / > 24m Institutional (+72m CPCV)", "LIFETIME": f"{trl_all:.1f}m Live (+72m Sim)", "VERDICT_ALL": eval_verdict("Track Record", trl_all), "90D": "90D Verified", "VERDICT_90D": "✅ Active", "28D": "28D Verified", "VERDICT_28D": "✅ Active"},
@@ -3477,10 +3476,10 @@ with tab3:
             else:
                 mmd_narrative = f"🧬 <strong>Feature Stability (MMD {avg_mmd:.4f} &le; {dynamic_mmd_ceiling:.2f} High-Beta Limit):</strong> Cross-asset manifold distribution remains well-conditioned within volatility bounds."
 
-            if avg_psr >= 0.35:
-                psr_narrative = f"⚔️ <strong>Canary Gate (PSR {avg_psr:.1%}):</strong> Cleared the 35.0% institutional promotion hurdle, authorizing production routing."
+            if avg_psr >= 0.65:
+                psr_narrative = f"⚔️ <strong>Canary Gate (PSR {avg_psr:.1%}):</strong> Cleared the 65.0% institutional promotion hurdle, authorizing production routing."
             else:
-                psr_narrative = f"🛡️ <strong>Canary Gate (PSR {avg_psr:.1%}):</strong> Below 35.0% promotion threshold; challenger models held in Shadow Fleet."
+                psr_narrative = f"🛡️ <strong>Canary Gate (PSR {avg_psr:.1%}):</strong> Below 65.0% promotion threshold; surviving incumbents preserved or capital held in cash."
 
             # --- DYNAMIC SECTION 1-3 INTERPRETATIONS ---
             if abs(beta_28d_val) <= 0.10 and abs(beta_all_val) <= 0.10:
@@ -3630,7 +3629,7 @@ with tab3:
                     <ul style="margin: 6px 0 0 0; padding-left: 20px; color: #cccccc; font-size: 13px; line-height: 1.6;">
                         <li><strong>Market Beta (&beta; = {beta_28d_val:+.2f} 28D | {beta_all_val:+.2f} Lifetime):</strong> {beta_text}</li>
                         <li><strong>Information Ratio ({ir_all_val:.2f} Lifetime | {ir_28d_val:.2f} 28D):</strong> {ir_text}</li>
-                        <li><strong>Canary PSR ({avg_psr:.1%}):</strong> {"Exceeds" if avg_psr >= 0.35 else "Below"} the institutional promotion hurdle (35.0%) against non-normal skew and fat tails.</li>
+                        <li><strong>Canary PSR ({avg_psr:.1%}):</strong> {"Exceeds" if avg_psr >= 0.65 else "Below"} the institutional promotion hurdle (65.0%) against non-normal skew and fat tails.</li>
                     </ul>
                 </div>
                 <div style="margin-bottom: 12px;">
@@ -3883,7 +3882,7 @@ with tab3:
                     )
                     
                     # Target Thresholds
-                    fig_canary.add_hline(y=35.0, line_dash="dot", line_color="#00ff41", annotation_text="Gate (35%)", secondary_y=False)
+                    fig_canary.add_hline(y=65.0, line_dash="dot", line_color="#00ff41", annotation_text="Gate (65%)", secondary_y=False)
                     fig_canary.add_hline(y=0.35, line_dash="dot", line_color="#c586c0", annotation_text="High-Beta Drift Limit (0.35)", secondary_y=True)
                     
                     fig_canary.update_layout(
@@ -4565,7 +4564,10 @@ with tab6:
                 narrative = "<strong>Condition:</strong> Scheduled corporate earnings/binary event detected within the next 48 hours."
                 directive = "<span style='color: #ffb000;'><strong>System Directive:</strong> 🛡️ <em>Earnings Quarantine.</em> Position force-closed to protect capital from unpredictable extended-hours gap risk.</span>"
             elif 'QUARANTINED' in status:
-                narrative = "<strong>Condition:</strong> The AI failed to find a mathematical edge during weekend training (Base IR &lt; 0)."
+                if base_ir > 0.0:
+                    narrative = f"<strong>Condition:</strong> Model holds a positive training blueprint (Base IR: {base_ir:.2f}) but is locked by a backend quarantine flag (check _opt_config.json)."
+                else:
+                    narrative = "<strong>Condition:</strong> The AI failed to find a mathematical edge during weekend training (Base IR &lt; 0)."
                 directive = "<span style='color: #ffb000;'><strong>System Directive:</strong> 🛑 <em>Trading Locked.</em> Capital is protected in cash until the next weekend retraining cycle generates a profitable blueprint.</span>"
             elif 'ABORTED' in status:
                 narrative = f"<strong>Condition:</strong> The model failed catastrophically in live execution, dropping to an unrecoverable Information Ratio ({live_ir:.2f})."
