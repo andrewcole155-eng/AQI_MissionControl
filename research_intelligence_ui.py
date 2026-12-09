@@ -340,28 +340,77 @@ def render_research_intelligence_panel(
             for lim in lims:
                 st.caption(f"• {lim}")
 
-    # SQLite Temporal Memory & Hypothesis Lifecycle Tracker
-    with st.expander(f"🗄️ Persistent SQLite Memory & Hypothesis Ledger ({selected_ticker})", expanded=False):
-        if not df_hyps.empty:
-            t_hyps = df_hyps[df_hyps["ticker"] == selected_ticker]
-            if not t_hyps.empty:
-                st.markdown("**Tracked Hypotheses (Open / Confirmed / Falsified / Expired)**")
-                st.dataframe(
-                    t_hyps[["created_at_utc", "expected_direction", "baseline_price", "confidence", "status", "resolution_note", "description"]],
-                    use_container_width=True,
-                    hide_index=True,
-                )
-        if not df_assess.empty:
-            t_hist = df_assess[df_assess["ticker"] == selected_ticker]
-            if not t_hist.empty:
-                st.markdown("**Historical Assessment Snapshots**")
-                st.dataframe(
-                    t_hist[["assessed_at_utc", "quant_direction", "quantamental_alignment", "overall_confidence", "contradiction_count", "macro_regime", "latest_close"]],
-                    use_container_width=True,
-                    hide_index=True,
-                )
-        if df_hyps.empty and df_assess.empty:
-            st.caption("SQLite intelligence ledger not yet populated or not mounted.")
+    # SQLite Temporal Memory & Hypothesis Lifecycle Tracker (with Cloud JSON Fallback)
+    with st.expander(f"🗄️ Persistent Memory & Hypothesis Ledger ({selected_ticker})", expanded=False):
+        has_sqlite = not (df_hyps.empty and df_assess.empty)
+
+        if has_sqlite:
+            if not df_hyps.empty:
+                t_hyps = df_hyps[df_hyps["ticker"] == selected_ticker]
+                if not t_hyps.empty:
+                    st.markdown("**Tracked Hypotheses (Open / Confirmed / Falsified / Expired)**")
+                    st.dataframe(
+                        t_hyps[[
+                            "created_at_utc", "expected_direction", "baseline_price",
+                            "confidence", "status", "resolution_note", "description"
+                        ]],
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                else:
+                    st.caption(f"No SQLite hypotheses recorded for {selected_ticker} yet.")
+
+            if not df_assess.empty:
+                t_hist = df_assess[df_assess["ticker"] == selected_ticker]
+                if not t_hist.empty:
+                    st.markdown("**Historical Assessment Snapshots**")
+                    st.dataframe(
+                        t_hist[[
+                            "assessed_at_utc", "quant_direction", "quantamental_alignment",
+                            "overall_confidence", "contradiction_count", "macro_regime", "latest_close"
+                        ]],
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+        else:
+            # Streamlit Cloud Fallback: reconstruct active ledger view from synced briefing JSON
+            st.caption("☁️ Cloud Mode: Displaying active hypotheses and latest snapshot from Google Sheets sync (local SQLite DB resides on VPS).")
+
+            if hyps:
+                st.markdown("**Active Hypotheses (Synced Snapshot)**")
+                cloud_hyps = [
+                    {
+                        "Created (UTC)": b.get("generated_at_utc", "N/A"),
+                        "Expires": h.get("expires_at_utc", h.get("horizon", "7d")),
+                        "Direction": h.get("expected_direction", "N/A"),
+                        "Confidence": round(float(h.get("confidence", 0.0)), 2),
+                        "Status": h.get("status", "OPEN"),
+                        "Description": h.get("description", ""),
+                    }
+                    for h in hyps
+                ]
+                st.dataframe(pd.DataFrame(cloud_hyps), use_container_width=True, hide_index=True)
+            else:
+                st.caption(f"No active hypotheses in the latest {selected_ticker} briefing.")
+
+            resolved = delta_blk.get("resolved_hypotheses", [])
+            if resolved:
+                st.markdown("**Recently Resolved Hypotheses**")
+                st.dataframe(pd.DataFrame(resolved), use_container_width=True, hide_index=True)
+
+            st.markdown("**Latest Synced Assessment Snapshot**")
+            macro_blk = ev_reg.get("macro", {})
+            price_blk = ev_reg.get("price_action", {})
+            latest_snap = [{
+                "Assessed (UTC)": b.get("generated_at_utc", "N/A"),
+                "Direction": b.get("quant_direction", "N/A"),
+                "Alignment": b.get("quantamental_alignment", "N/A"),
+                "Confidence": round(float(conf_blk.get("overall_research_confidence", 0.0)), 3),
+                "Contradictions": len(contras),
+                "Macro Regime": macro_blk.get("regime", "UNKNOWN"),
+                "Latest Close": price_blk.get("latest_close", "N/A"),
+            }]
+            st.dataframe(pd.DataFrame(latest_snap), use_container_width=True, hide_index=True)
 
     # Export / Download Controls
     st.markdown("#### 📥 Export Briefing Artifacts")
