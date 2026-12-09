@@ -1,7 +1,8 @@
 """
 AQI Mission Control — Deterministic Research Intelligence UI Panel
 Reads 12-section JSON/CSV briefings from observations/diligence_reports/
-and temporal memory / hypothesis lifecycles (read-only) from aqi_intelligence.db.
+and temporal memory / hypothesis lifecycles (read-only) from aqi_intelligence.db,
+with automatic Google Sheets fallback for Streamlit Cloud.
 """
 
 import os
@@ -11,6 +12,7 @@ from typing import Dict, Any, List, Optional
 import pandas as pd
 import streamlit as st
 import gspread
+
 
 @st.cache_data(ttl=60)
 def _load_briefings(diligence_dir: str) -> Dict[str, Dict[str, Any]]:
@@ -144,12 +146,24 @@ def render_research_intelligence_panel(
         for b in briefings.values()
     ]
     avg_conf = sum(confs) / len(confs) if confs else 0.0
-    open_hyps = int((df_hyps["status"] == "OPEN").sum()) if not df_hyps.empty else 0
+
+    if not df_hyps.empty:
+        open_hyps = int((df_hyps["status"] == "OPEN").sum())
+    else:
+        open_hyps = sum(
+            len(b.get("sections", {}).get("6_emerging_risks_and_hypotheses", []))
+            for b in briefings.values()
+        )
 
     k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric("Briefings Active", f"{n_researched} / {total_tracked}")
     k2.metric("🟢 Aligned", f"{n_aligned}")
-    k3.metric("🔴 Conflicting", f"{n_conflicting}", delta="Review Contradictions" if n_conflicting > 0 else "Clear", delta_color="inverse" if n_conflicting > 0 else "normal")
+    k3.metric(
+        "🔴 Conflicting",
+        f"{n_conflicting}",
+        delta="Review Contradictions" if n_conflicting > 0 else "Clear",
+        delta_color="inverse" if n_conflicting > 0 else "normal",
+    )
     k4.metric("Avg Confidence", f"{avg_conf:.3f}")
     k5.metric("Open Hypotheses", f"{open_hyps}")
 
@@ -237,7 +251,11 @@ def render_research_intelligence_panel(
     c2.metric("Evidence Strength", f"{conf_blk.get('evidence_strength', 0.0):.3f}")
     c3.metric("Classification", f"{conf_blk.get('classification_confidence', 0.0):.3f}")
     c4.metric("Relationships", f"{conf_blk.get('relationship_confidence', 0.0):.3f}")
-    c5.metric("Overall Confidence", f"{conf_blk.get('overall_research_confidence', 0.0):.3f}", conf_blk.get("sufficiency_label", ""))
+    c5.metric(
+        "Overall Confidence",
+        f"{conf_blk.get('overall_research_confidence', 0.0):.3f}",
+        conf_blk.get("sufficiency_label", ""),
+    )
 
     # Surface Contradictions Prominently (Section 7)
     if contras:
@@ -340,30 +358,28 @@ def render_research_intelligence_panel(
             for lim in lims:
                 st.caption(f"• {lim}")
 
-    # SQLite Temporal Memory & Hypothesis Lifecycle Tracker (with Cloud JSON Fallback)
-    with st.expander(f"🗄️ Persistent Memory & Hypothesis Ledger ({selected_ticker})", expanded=False):
+    # Fleet Persistent Memory & Hypothesis Lifecycle Tracker (SQLite Primary + Cloud JSON Fallback)
+    with st.expander("🗄️ Fleet Persistent Memory & Hypothesis Ledger", expanded=False):
         has_sqlite = not (df_hyps.empty and df_assess.empty)
 
         if has_sqlite:
             if not df_hyps.empty:
-                t_hyps = df_hyps[df_hyps["ticker"] == selected_ticker]
-                if not t_hyps.empty:
-                    st.markdown("**Tracked Hypotheses (Open / Confirmed / Falsified / Expired)**")
-                    st.dataframe(
-                        t_hyps[[
-                            "created_at_utc", "expected_direction", "baseline_price",
-                            "confidence", "status", "resolution_note", "description"
-                        ]],
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-                else:
-                    st.caption(f"No SQLite hypotheses recorded for {selected_ticker} yet.")
+                st.markdown("**Tracked Fleet Hypotheses (Open / Confirmed / Falsified / Expired)**")
+                st.dataframe(
+                    df_hyps[[
+                        "ticker", "created_at_utc", "expected_direction", "baseline_price",
+                        "confidence", "status", "resolution_note", "description"
+                    ]],
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.caption("No SQLite hypotheses recorded across the fleet yet.")
 
             if not df_assess.empty:
                 t_hist = df_assess[df_assess["ticker"] == selected_ticker]
                 if not t_hist.empty:
-                    st.markdown("**Historical Assessment Snapshots**")
+                    st.markdown(f"**Historical Assessment Snapshots ({selected_ticker})**")
                     st.dataframe(
                         t_hist[[
                             "assessed_at_utc", "quant_direction", "quantamental_alignment",
@@ -373,35 +389,42 @@ def render_research_intelligence_panel(
                         hide_index=True,
                     )
         else:
-            # Streamlit Cloud Fallback: reconstruct active ledger view from synced briefing JSON
-            st.caption("☁️ Cloud Mode: Displaying active hypotheses and latest snapshot from Google Sheets sync (local SQLite DB resides on VPS).")
+            st.caption("☁️ Cloud Mode: Displaying active hypotheses across all synced briefings (local SQLite DB resides on VPS).")
 
-            if hyps:
-                st.markdown("**Active Hypotheses (Synced Snapshot)**")
-                cloud_hyps = [
-                    {
-                        "Created (UTC)": b.get("generated_at_utc", "N/A"),
+            all_cloud_hyps = []
+            all_resolved_hyps = []
+            for t_sym, b_item in briefings.items():
+                b_sec = b_item.get("sections", {})
+                for h in b_sec.get("6_emerging_risks_and_hypotheses", []):
+                    all_cloud_hyps.append({
+                        "Ticker": t_sym,
+                        "Created (UTC)": b_item.get("generated_at_utc", "N/A"),
                         "Expires": h.get("expires_at_utc", h.get("horizon", "7d")),
                         "Direction": h.get("expected_direction", "N/A"),
                         "Confidence": round(float(h.get("confidence", 0.0)), 2),
                         "Status": h.get("status", "OPEN"),
                         "Description": h.get("description", ""),
-                    }
-                    for h in hyps
-                ]
-                st.dataframe(pd.DataFrame(cloud_hyps), use_container_width=True, hide_index=True)
+                    })
+                for r_h in b_sec.get("9_historical_comparison", {}).get("resolved_hypotheses", []):
+                    row_copy = dict(r_h)
+                    row_copy.setdefault("Ticker", t_sym)
+                    all_resolved_hyps.append(row_copy)
+
+            if all_cloud_hyps:
+                st.markdown("**Active Fleet Hypotheses (All Synced Tickers)**")
+                st.dataframe(pd.DataFrame(all_cloud_hyps), use_container_width=True, hide_index=True)
             else:
-                st.caption(f"No active hypotheses in the latest {selected_ticker} briefing.")
+                st.caption("No active hypotheses across the fleet in the current briefing cycle.")
 
-            resolved = delta_blk.get("resolved_hypotheses", [])
-            if resolved:
-                st.markdown("**Recently Resolved Hypotheses**")
-                st.dataframe(pd.DataFrame(resolved), use_container_width=True, hide_index=True)
+            if all_resolved_hyps:
+                st.markdown("**Recently Resolved Fleet Hypotheses**")
+                st.dataframe(pd.DataFrame(all_resolved_hyps), use_container_width=True, hide_index=True)
 
-            st.markdown("**Latest Synced Assessment Snapshot**")
+            st.markdown(f"**Latest Synced Assessment Snapshot ({selected_ticker})**")
             macro_blk = ev_reg.get("macro", {})
             price_blk = ev_reg.get("price_action", {})
             latest_snap = [{
+                "Ticker": selected_ticker,
                 "Assessed (UTC)": b.get("generated_at_utc", "N/A"),
                 "Direction": b.get("quant_direction", "N/A"),
                 "Alignment": b.get("quantamental_alignment", "N/A"),
@@ -420,8 +443,23 @@ def render_research_intelligence_panel(
 
     if os.path.exists(md_path):
         with open(md_path, "r", encoding="utf-8") as f:
-            d1.download_button(f"📄 Download {selected_ticker} Markdown", f.read(), file_name=f"{selected_ticker}_briefing.md", mime="text/markdown")
+            d1.download_button(
+                f"📄 Download {selected_ticker} Markdown",
+                f.read(),
+                file_name=f"{selected_ticker}_briefing.md",
+                mime="text/markdown",
+            )
     if os.path.exists(html_path):
         with open(html_path, "r", encoding="utf-8") as f:
-            d2.download_button(f"🌐 Download {selected_ticker} HTML", f.read(), file_name=f"{selected_ticker}_diligence.html", mime="text/html")
-    d3.download_button(f"🧾 Download {selected_ticker} JSON", json.dumps(b, indent=2), file_name=f"{selected_ticker}_briefing.json", mime="application/json")
+            d2.download_button(
+                f"🌐 Download {selected_ticker} HTML",
+                f.read(),
+                file_name=f"{selected_ticker}_diligence.html",
+                mime="text/html",
+            )
+    d3.download_button(
+        f"🧾 Download {selected_ticker} JSON",
+        json.dumps(b, indent=2),
+        file_name=f"{selected_ticker}_briefing.json",
+        mime="application/json",
+    )
