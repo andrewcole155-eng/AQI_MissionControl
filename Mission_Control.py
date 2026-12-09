@@ -34,6 +34,7 @@ from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, 
 from reportlab.lib.styles import getSampleStyleSheet
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from ga_governance_ui import render_ga_governance_panel
+from research_intelligence_ui import render_research_intelligence_panel
 
 # --- SUPPRESS THIRD-PARTY WARNINGS ---
 warnings.filterwarnings("ignore", category=FutureWarning, module="yfinance")
@@ -54,6 +55,8 @@ else:
 
 CONFIG_DIR = os.path.join(ROOT_DIR, 'config')
 OBSERVATIONS_DIR = os.path.join(ROOT_DIR, 'observations')
+DILIGENCE_DIR = os.path.join(OBSERVATIONS_DIR, 'diligence_reports')
+INTELLIGENCE_DB_PATH = os.path.join(OBSERVATIONS_DIR, 'aqi_intelligence.db')
 MODELS_DIR = os.path.join(ROOT_DIR, 'Models')
 
 ALPACA_CONFIG_PATH = os.path.join(CONFIG_DIR, 'config_Alpaca_REAL_V2.json')
@@ -2560,7 +2563,14 @@ maint_margin = float(account.get('maintenance_margin', 0)) if account else 0.0
 equity_val = float(account['equity']) if account else 0.0
 margin_util = (maint_margin / equity_val * 100) if equity_val > 0 else 0.0
 
-tab1, tab2, tab3, tab5, tab6 = st.tabs(["🧠 Bot Logic & Positions", "📜 Raw Logs", "📈 Real Performance", "🌌 Phase Space", "🧬 Model Lifecycle"])
+tab1, tab2, tab3, tab5, tab6, tab7 = st.tabs([
+    "🧠 Bot Logic & Positions",
+    "📜 Raw Logs",
+    "📈 Real Performance",
+    "🌌 Phase Space",
+    "🧬 Model Lifecycle",
+    "📰 Research Intelligence"
+])
 
 with tab1:
     avg_market_move = sum([float(p['unrealized_plpc']) for p in positions]) * 100 if positions else 0.0
@@ -4616,6 +4626,13 @@ with tab6:
         st.markdown(html_output, unsafe_allow_html=True)
     else:
         st.info("Awaiting model performance data from the live execution log stream...")
+
+with tab7:
+    render_research_intelligence_panel(
+        diligence_dir=DILIGENCE_DIR,
+        db_path=INTELLIGENCE_DB_PATH,
+        monitored_tickers=list(load_global_config().get("asset_index_map", {}).keys()),
+    )    
 
 if auto_refresh:
     from streamlit_autorefresh import st_autorefresh
