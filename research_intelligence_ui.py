@@ -10,26 +10,45 @@ import sqlite3
 from typing import Dict, Any, List, Optional
 import pandas as pd
 import streamlit as st
+import gspread
 
-
-@st.cache_data(ttl=30)
+@st.cache_data(ttl=60)
 def _load_briefings(diligence_dir: str) -> Dict[str, Dict[str, Any]]:
-    """Loads all *_briefing.json artifacts from diligence_reports/ sorted newest-first."""
+    """Loads *_briefing.json from local disk first, falling back to Google Sheets (Angel_Bot_Logs)."""
     briefings: Dict[str, Dict[str, Any]] = {}
-    if not os.path.isdir(diligence_dir):
-        return briefings
 
-    for fname in os.listdir(diligence_dir):
-        if not fname.endswith("_briefing.json"):
-            continue
-        fpath = os.path.join(diligence_dir, fname)
+    # 1. Primary: Local VPS Disk (when running inside Docker aqi_dashboard)
+    if os.path.isdir(diligence_dir):
+        for fname in os.listdir(diligence_dir):
+            if not fname.endswith("_briefing.json"):
+                continue
+            fpath = os.path.join(diligence_dir, fname)
+            try:
+                with open(fpath, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                ticker = str(data.get("ticker") or fname.replace("_briefing.json", "")).upper()
+                briefings[ticker] = data
+            except Exception:
+                continue
+
+    # 2. Secondary: Google Sheets Bridge (Streamlit Cloud)
+    if not briefings:
         try:
-            with open(fpath, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            ticker = str(data.get("ticker") or fname.replace("_briefing.json", "")).upper()
-            briefings[ticker] = data
+            credentials = st.secrets["gcp_service_account"]
+            gc = gspread.service_account_from_dict(credentials)
+            sh = gc.open("Angel_Bot_Logs")
+            ws = sh.worksheet("Research_Briefings")
+            rows = ws.get_all_records()
+            for r in rows:
+                raw_json = r.get("Briefing_JSON")
+                if not raw_json:
+                    continue
+                data = json.loads(raw_json)
+                ticker = str(data.get("ticker") or r.get("Ticker", "")).upper()
+                if ticker:
+                    briefings[ticker] = data
         except Exception:
-            continue
+            pass
 
     return dict(
         sorted(
