@@ -10,6 +10,7 @@ import json
 import sqlite3
 from typing import Dict, Any, List, Optional
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 import gspread
 
@@ -100,17 +101,139 @@ def _load_sqlite_memory(db_path: str) -> tuple:
 def _alignment_badge_html(alignment: str) -> str:
     align = str(alignment).upper()
     if align == "ALIGNED":
-        bg, fg = "#00ff41", "#111111"
+        bg, fg, label = "#00ff41", "#111111", "ALIGNED (Story Backs Signal)"
     elif align == "CONFLICTING":
-        bg, fg = "#ff4b4b", "#ffffff"
+        bg, fg, label = "#ff4b4b", "#ffffff", "CONFLICTING (Headwinds Detected)"
     elif align == "INSUFFICIENT_EVIDENCE":
-        bg, fg = "#6c757d", "#ffffff"
+        bg, fg, label = "#6c757d", "#ffffff", "LIMITED DATA"
     else:
-        bg, fg = "#ffb000", "#111111"
+        bg, fg, label = "#ffb000", "#111111", align
     return (
-        f"<span style='background-color:{bg}; color:{fg}; padding:3px 10px; "
-        f"border-radius:4px; font-weight:bold; font-size:0.85em;'>{align}</span>"
+        f"<span style='background-color:{bg}; color:{fg}; padding:4px 10px; "
+        f"border-radius:4px; font-weight:bold; font-size:0.85em;'>{label}</span>"
     )
+
+
+def _build_plain_english_thesis(ticker: str, b: Dict[str, Any]) -> Dict[str, str]:
+    """Translates raw quantitative + fundamental fields into an everyday plain-English narrative."""
+    sec = b.get("sections", {})
+    ev_reg = sec.get("12_evidence_register", {})
+    price_blk = ev_reg.get("price_action", {}) or {}
+    fund_blk = ev_reg.get("fundamentals", {}) or {}
+    macro_blk = ev_reg.get("macro", {}) or {}
+    contras = sec.get("7_contradictory_evidence", [])
+
+    direction = str(b.get("quant_direction", "NEUTRAL")).upper()
+    alignment = str(b.get("quantamental_alignment", "NEUTRAL")).upper()
+    catalyst = str(b.get("primary_catalyst", "No major single catalyst")).strip()
+
+    action_phrase = (
+        "BUY (Go Long)" if direction == "BULLISH"
+        else ("SELL / SHORT" if direction == "BEARISH" else "EXIT / HOLD")
+    )
+
+    close_px = price_blk.get("latest_close")
+    ret_1d = price_blk.get("return_1d_pct")
+    target_px = fund_blk.get("target_mean_price")
+    rev_growth = fund_blk.get("revenue_growth")
+    vix_regime = str(macro_blk.get("regime", "NORMAL")).title()
+
+    parts = []
+    if close_px is not None:
+        move_str = f" (after a {float(ret_1d):+.1f}% daily move)" if ret_1d is not None else ""
+        parts.append(f"The AI model wants to **{action_phrase} {ticker}** at **${float(close_px):.2f}**{move_str}.")
+    else:
+        parts.append(f"The AI model wants to **{action_phrase} {ticker}**.")
+
+    if alignment == "ALIGNED":
+        parts.append("Real-world company data and market trends **agree** with this trade.")
+    elif alignment == "CONFLICTING":
+        parts.append(f"However, real-world evidence shows **{len(contras)} conflict(s)** against this direction—treat with caution.")
+    else:
+        parts.append("Real-world catalysts are currently quiet or mixed.")
+
+    highlights = []
+    if catalyst and "no major" not in catalyst.lower():
+        highlights.append(f"**Key Driver:** {catalyst}")
+    if rev_growth is not None:
+        highlights.append(f"**Revenue Growth:** {float(rev_growth) * 100:+.1f}% YoY")
+    if close_px and target_px:
+        upside = ((float(target_px) - float(close_px)) / float(close_px)) * 100.0
+        highlights.append(f"**Wall St. Target:** ${float(target_px):.2f} ({upside:+.1f}% implied)")
+    highlights.append(f"**Market Mood (VIX):** {vix_regime}")
+
+    if alignment == "ALIGNED":
+        verdict_color = "#00ff41"
+        verdict_title = "🟢 Bottom Line: Fundamental Tailwinds Confirm AI Signal"
+    elif alignment == "CONFLICTING":
+        verdict_color = "#ff4b4b"
+        verdict_title = "🔴 Bottom Line: Fundamental Red Flags — Verify Before Sizing Up"
+    else:
+        verdict_color = "#ffb000"
+        verdict_title = "🟡 Bottom Line: Technical / Quant-Driven Setup (Quiet News Cycle)"
+
+    return {
+        "color": verdict_color,
+        "title": verdict_title,
+        "story": " ".join(parts),
+        "bullets": " &nbsp;&bull;&nbsp; ".join(highlights),
+    }
+
+
+def _render_price_target_chart(ticker: str, close_px: float, target_px: Optional[float], direction: str) -> None:
+    """Renders a clean visual horizontal price & target range map."""
+    is_bull = str(direction).upper() != "BEARISH"
+    confirm_px = close_px * (1.05 if is_bull else 0.95)
+    invalid_px = close_px * (0.95 if is_bull else 1.05)
+
+    points_x = [invalid_px, close_px, confirm_px]
+    points_labels = [
+        f"Stop / Invalid<br>${invalid_px:.2f} (-5%)",
+        f"Current Price<br>${close_px:.2f}",
+        f"5% Confirm<br>${confirm_px:.2f}",
+    ]
+    points_colors = ["#ff4b4b", "#ffffff", "#00ff41"]
+
+    if target_px and float(target_px) > 0:
+        t_val = float(target_px)
+        upside = ((t_val - close_px) / close_px) * 100.0
+        points_x.append(t_val)
+        points_labels.append(f"Wall St. Target<br>${t_val:.2f} ({upside:+.1f}%)")
+        points_colors.append("#569cd6")
+
+    low_bound = min(points_x) * 0.96
+    high_bound = max(points_x) * 1.04
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=[low_bound, high_bound],
+        y=[1, 1],
+        mode="lines",
+        line=dict(color="#444444", width=6),
+        hoverinfo="skip",
+        showlegend=False,
+    ))
+    fig.add_trace(go.Scatter(
+        x=points_x,
+        y=[1] * len(points_x),
+        mode="markers+text",
+        text=points_labels,
+        textposition=["bottom center", "top center", "bottom center", "top center"][:len(points_x)],
+        textfont=dict(color="#e0e0e0", size=11),
+        marker=dict(size=14, color=points_colors, line=dict(color="#111111", width=2)),
+        hovertemplate="%{text}<extra></extra>",
+        showlegend=False,
+    ))
+    fig.update_layout(
+        title=dict(text=f"📍 {ticker} Price Map: Risk Floor vs. Breakout & Analyst Target", font=dict(size=13, color="#cccccc")),
+        height=155,
+        margin=dict(l=15, r=15, t=35, b=25),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        xaxis=dict(range=[low_bound, high_bound], showgrid=False, zeroline=False, tickprefix="$", color="#9e9e9e"),
+        yaxis=dict(range=[0.4, 1.6], visible=False),
+    )
+    st.plotly_chart(fig, use_container_width=True)
 
 
 def render_research_intelligence_panel(
@@ -119,11 +242,20 @@ def render_research_intelligence_panel(
     monitored_tickers: Optional[List[str]] = None,
 ) -> None:
     """Renders the full Research Intelligence tab in AQI Mission Control."""
-    st.subheader("📰 Deterministic Research Intelligence & Quantamental Briefings")
+    st.subheader("📰 Research Intelligence & Plain-English Trade Briefings")
     st.caption(
-        "100% local, zero-LLM intelligence engine — SEC EDGAR filings, Alpaca/Google News RSS, "
-        "Yahoo fundamentals, FRED macro, and SQLite temporal memory."
+        "Checks whether real-world filings, news, analyst targets, and market volatility agree with the AI's trading signals."
     )
+
+    with st.expander("📖 How to Read This Page (Plain-English Guide)", expanded=False):
+        st.markdown("""
+- **What this does:** Every time the trading AI wants to buy or sell a stock, this engine automatically reads SEC filings, financial news, Wall Street targets, and market volatility (VIX) to verify whether the real-world story supports the trade.
+- **🟢 Aligned vs. 🔴 Conflicting:**
+  - **Aligned:** Company news, financials, and price momentum back up the AI's trade.
+  - **Conflicting:** The AI wants to buy, but fundamentals or recent headlines show headwinds (or vice versa).
+- **Confidence Score (0.00 – 1.00):** Measures how complete and consistent the evidence is (`> 0.70` = Well Supported, `0.50–0.70` = Moderate, `< 0.50` = Thin Data).
+- **Test Hypotheses:** Concrete, 7-day predictions (e.g., *"Stock should follow through +5% after its SEC filing"*) that the system tracks automatically to see if the catalyst actually played out.
+        """)
 
     briefings = _load_briefings(diligence_dir)
     active_db = db_path if os.path.exists(db_path) else ("/tmp/aqi_intelligence.db" if os.path.exists("/tmp/aqi_intelligence.db") else "")
@@ -156,38 +288,42 @@ def render_research_intelligence_panel(
         )
 
     k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("Briefings Active", f"{n_researched} / {total_tracked}")
-    k2.metric("🟢 Aligned", f"{n_aligned}")
+    k1.metric("Stocks Analyzed", f"{n_researched} / {total_tracked}")
+    k2.metric("🟢 Story Aligned", f"{n_aligned}", "Thesis Backed")
     k3.metric(
         "🔴 Conflicting",
         f"{n_conflicting}",
-        delta="Review Contradictions" if n_conflicting > 0 else "Clear",
+        delta="Needs Caution" if n_conflicting > 0 else "All Clear",
         delta_color="inverse" if n_conflicting > 0 else "normal",
     )
-    k4.metric("Avg Confidence", f"{avg_conf:.3f}")
-    k5.metric("Open Hypotheses", f"{open_hyps}")
+    k4.metric("Avg Evidence Score", f"{avg_conf:.0%}")
+    k5.metric("Active Predictions", f"{open_hyps}")
 
     st.divider()
 
     # --- 2. FLEET QUANTAMENTAL OVERVIEW TABLE ---
-    st.markdown("### 🧭 Fleet Quantamental Matrix")
+    st.markdown("### 🧭 Fleet Overview (At-a-Glance Verdict)")
     matrix_rows = []
     for ticker, b in briefings.items():
         sec = b.get("sections", {})
         conf_blk = sec.get("10_research_confidence", {})
-        qc_blk = sec.get("12_evidence_register", {}).get("quality_control", {})
-        macro_blk = sec.get("12_evidence_register", {}).get("macro", {})
+        ev_reg = sec.get("12_evidence_register", {})
+        qc_blk = ev_reg.get("quality_control", {})
+        macro_blk = ev_reg.get("macro", {})
         contras = sec.get("7_contradictory_evidence", [])
+
+        ok_sources = qc_blk.get("ok_sources", 0)
+        tot_sources = qc_blk.get("total_sources", 5)
 
         matrix_rows.append({
             "Ticker": ticker,
-            "Signal": b.get("quant_direction", "N/A"),
-            "Alignment": b.get("quantamental_alignment", "N/A"),
-            "Confidence": float(conf_blk.get("overall_research_confidence", 0.0)),
-            "Quality": qc_blk.get("quality_grade", "N/A"),
-            "Contradictions": len(contras),
-            "Macro Regime": macro_blk.get("regime", "UNKNOWN"),
-            "Primary Catalyst": b.get("primary_catalyst", ""),
+            "AI Signal": b.get("quant_direction", "N/A"),
+            "Real-World Fit": b.get("quantamental_alignment", "N/A"),
+            "Evidence Score": f"{float(conf_blk.get('overall_research_confidence', 0.0)):.0%}",
+            "Feeds Live": f"{ok_sources}/{tot_sources}",
+            "Red Flags": len(contras),
+            "Market Mood": macro_blk.get("regime", "NORMAL"),
+            "Main Story / Catalyst": b.get("primary_catalyst", ""),
             "Updated (UTC)": b.get("generated_at_utc", ""),
         })
 
@@ -201,72 +337,78 @@ def render_research_intelligence_panel(
             return "color: #ff4b4b; font-weight: bold;"
         return "color: #ffb000; font-weight: bold;"
 
-    styled_matrix = df_matrix.style.map(_style_alignment, subset=["Alignment"]).format({"Confidence": "{:.3f}"})
+    styled_matrix = df_matrix.style.map(_style_alignment, subset=["Real-World Fit"])
     st.dataframe(styled_matrix, use_container_width=True, hide_index=True)
 
     st.divider()
 
-    # --- 3. 12-SECTION INTERACTIVE TICKER DOSSIER ---
-    st.markdown("### 📋 12-Section Intelligence Dossier")
+    # --- 3. PLAIN-ENGLISH DOSSIER + TECHNICAL DEEP DIVE ---
+    st.markdown("### 📋 Asset Briefing & Trade Playbook")
     ticker_options = list(briefings.keys())
-    selected_ticker = st.selectbox("Select Asset Briefing", ticker_options, index=0)
+    selected_ticker = st.selectbox("Choose a Stock to Inspect", ticker_options, index=0)
 
     b = briefings[selected_ticker]
     sec = b.get("sections", {})
     conf_blk = sec.get("10_research_confidence", {})
     ev_reg = sec.get("12_evidence_register", {})
     qc_blk = ev_reg.get("quality_control", {})
+    price_blk = ev_reg.get("price_action", {}) or {}
+    fund_blk = ev_reg.get("fundamentals", {}) or {}
     contras = sec.get("7_contradictory_evidence", [])
     hyps = sec.get("6_emerging_risks_and_hypotheses", [])
     rels = sec.get("8_event_and_relationship_intelligence", [])
     delta_blk = sec.get("9_historical_comparison", {})
     priorities = sec.get("11_monitoring_priorities", [])
 
-    # Dossier Header Card
+    # 3A. Plain-English Bottom Line Story Card
+    thesis = _build_plain_english_thesis(selected_ticker, b)
     badge = _alignment_badge_html(b.get("quantamental_alignment", "N/A"))
+    ok_src = qc_blk.get("ok_sources", 0)
+    tot_src = qc_blk.get("total_sources", 5)
+
     st.markdown(
         f"""
-        <div style="background-color:#1e1e1e; border-left:5px solid #569cd6; padding:16px; border-radius:6px; margin-bottom:14px;">
-            <div style="display:flex; justify-content:space-between; align-items:center;">
+        <div style="background-color:#1e1e1e; border-left:6px solid {thesis['color']}; padding:18px; border-radius:8px; margin-bottom:14px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
                 <div>
-                    <strong style="font-size:1.35em; color:#ffffff;">{selected_ticker}</strong>
+                    <strong style="font-size:1.4em; color:#ffffff;">{selected_ticker}</strong>
                     &nbsp;&nbsp;{badge}
-                    <span style="color:#cccccc; margin-left:10px; font-size:0.9em;">Signal: <strong>{b.get('quant_direction')}</strong></span>
+                    <span style="color:#cccccc; margin-left:10px; font-size:0.92em;">AI Intent: <strong>{b.get('quant_direction')}</strong></span>
                 </div>
                 <div style="color:#9e9e9e; font-size:0.85em;">
-                    Generated: {b.get('generated_at_utc')} &bull; Quality: <strong>{qc_blk.get('quality_grade', 'N/A')}</strong>
+                    Data Coverage: <strong>{ok_src}/{tot_src} Feeds Live</strong> &bull; {b.get('generated_at_utc')}
                 </div>
             </div>
-            <p style="margin:10px 0 0 0; color:#dcdcdc; font-size:0.95em; line-height:1.5;">
-                <strong>1. Executive Assessment:</strong> {sec.get('1_executive_assessment', 'N/A')}
+            <div style="margin-top:12px; font-size:1.02em; font-weight:bold; color:{thesis['color']};">
+                {thesis['title']}
+            </div>
+            <p style="margin:6px 0 10px 0; color:#e6e6e6; font-size:0.96em; line-height:1.55;">
+                {thesis['story']}
             </p>
+            <div style="background-color:#252526; padding:8px 12px; border-radius:5px; font-size:0.88em; color:#cccccc;">
+                {thesis['bullets']}
+            </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    # 5-Axis Research Confidence Bar (Section 10)
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Source Quality", f"{conf_blk.get('source_quality', 0.0):.3f}")
-    c2.metric("Evidence Strength", f"{conf_blk.get('evidence_strength', 0.0):.3f}")
-    c3.metric("Classification", f"{conf_blk.get('classification_confidence', 0.0):.3f}")
-    c4.metric("Relationships", f"{conf_blk.get('relationship_confidence', 0.0):.3f}")
-    c5.metric(
-        "Overall Confidence",
-        f"{conf_blk.get('overall_research_confidence', 0.0):.3f}",
-        conf_blk.get("sufficiency_label", ""),
-    )
+    # 3B. Visual Price & Target Range Map
+    close_px = price_blk.get("latest_close")
+    target_px = fund_blk.get("target_mean_price")
+    if close_px is not None and float(close_px) > 0:
+        _render_price_target_chart(selected_ticker, float(close_px), target_px, b.get("quant_direction", "BULLISH"))
 
-    # Surface Contradictions Prominently (Section 7)
+    # 3C. Surface Contradictions / Warnings Prominently in Plain English
     if contras:
-        st.markdown("#### ⚠️ 7. Contradictory Evidence Detected")
+        st.markdown("#### ⚠️ Why Is This Flagged as Conflicting?")
         for c in contras:
             sev = c.get("severity", "LOW")
             msg = (
-                f"**[{sev}] {c.get('contradiction')}**  \n"
-                f"• *Supporting:* {c.get('supporting_evidence')}  \n"
-                f"• *Opposing:* {c.get('opposing_evidence')}  \n"
-                f"• *Verification Needed:* {c.get('required_information')}"
+                f"**{c.get('contradiction')}**  \n"
+                f"• **AI's Case:** {c.get('supporting_evidence')}  \n"
+                f"• **Pushback / Risk:** {c.get('opposing_evidence')}  \n"
+                f"• **What Would Resolve It:** {c.get('required_information')}"
             )
             if sev == "HIGH":
                 st.error(msg)
@@ -275,15 +417,42 @@ def render_research_intelligence_panel(
             else:
                 st.info(msg)
 
-    # Core Intelligence Pillars (Sections 2, 3, 4, 5)
+    # 3D. Actionable "If / Then" Trade Playbook (Plain-English Hypotheses & Watchlist)
+    st.markdown("#### 🎯 What to Watch Next (7-Day Playbook)")
+    play_l, play_r = st.columns(2)
+    with play_l:
+        if hyps:
+            for h in hyps:
+                st.success(
+                    f"**✅ Bullish Confirmation ({h.get('confidence', 0):.0%} confidence):**  \n"
+                    f"{h.get('confirmation_requirements')}"
+                )
+                st.error(
+                    f"**❌ Thesis Invalidation (Exit / Stand Down):**  \n"
+                    f"{h.get('falsification_conditions')}"
+                )
+        else:
+            st.info(
+                "**Standard Technical Tracking:** No unusual news or filing catalyst triggered a 7-day event bet. "
+                "The AI is trading pure price/volume patterns under standard stop-loss rules."
+            )
+
+    with play_r:
+        st.markdown("**Key Monitoring Checklist:**")
+        for p in priorities:
+            st.markdown(f"- {p}")
+        st.caption(f"🕒 **History Check:** {delta_blk.get('summary', 'First baseline snapshot recorded.')}")
+
+    # 3E. Human-Friendly Pillar Cards (Cleanly Formatted)
+    st.markdown("#### 🔍 The 4 Underlying Evidence Pillars")
     col_l, col_r = st.columns(2)
     with col_l:
         st.markdown(
             f"""
             <div style="background-color:#252526; padding:14px; border-radius:6px; margin-bottom:10px;">
-                <strong style="color:#569cd6;">2. Material Developments</strong>
+                <strong style="color:#569cd6;">🗞️ News &amp; SEC Filings</strong>
                 <p style="color:#cccccc; font-size:0.9em; margin:6px 0 12px 0;">{sec.get('2_material_developments', 'N/A')}</p>
-                <strong style="color:#4ec9b0;">3. Macroeconomic Intelligence</strong>
+                <strong style="color:#4ec9b0;">🌍 Broader Market Environment (VIX)</strong>
                 <p style="color:#cccccc; font-size:0.9em; margin:6px 0 0 0;">{sec.get('3_macroeconomic_intelligence', 'N/A')}</p>
             </div>
             """,
@@ -293,78 +462,75 @@ def render_research_intelligence_panel(
         st.markdown(
             f"""
             <div style="background-color:#252526; padding:14px; border-radius:6px; margin-bottom:10px;">
-                <strong style="color:#dcdcaa;">4. Financial Market Intelligence</strong>
+                <strong style="color:#dcdcaa;">📈 Recent Stock Price &amp; Volume</strong>
                 <p style="color:#cccccc; font-size:0.9em; margin:6px 0 12px 0;">{sec.get('4_financial_market_intelligence', 'N/A')}</p>
-                <strong style="color:#c586c0;">5. Corporate Intelligence</strong>
+                <strong style="color:#c586c0;">🏢 Company Financial Health</strong>
                 <p style="color:#cccccc; font-size:0.9em; margin:6px 0 0 0;">{sec.get('5_corporate_intelligence', 'N/A')}</p>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-    # Sections 6, 8, 9, 11 in Structured Columns
-    col_b1, col_b2 = st.columns(2)
-    with col_b1:
-        st.markdown("#### 🔬 6. Emerging Risks & Hypotheses")
-        if hyps:
-            for h in hyps:
-                st.markdown(
-                    f"- **[{h.get('expected_direction')} | Conf {h.get('confidence', 0):.2f}]** {h.get('description')}  \n"
-                    f"  *Confirm:* {h.get('confirmation_requirements')} | *Falsify:* {h.get('falsification_conditions')}"
-                )
-        else:
-            st.caption("No active hypotheses triggered above threshold.")
+    # 3F. Collapsible Institutional Audit & Raw Telemetry (For Deep Inspection)
+    with st.expander("🔬 Institutional Audit: Confidence Breakdown, Causal Links & Raw Evidence", expanded=False):
+        st.markdown("**5-Axis Evidence Confidence Breakdown**")
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric("Source Reliability", f"{conf_blk.get('source_quality', 0.0):.0%}")
+        c2.metric("Evidence Depth", f"{conf_blk.get('evidence_strength', 0.0):.0%}")
+        c3.metric("Signal Clarity", f"{conf_blk.get('classification_confidence', 0.0):.0%}")
+        c4.metric("Causal Link Strength", f"{conf_blk.get('relationship_confidence', 0.0):.0%}")
+        c5.metric(
+            "Overall Score",
+            f"{conf_blk.get('overall_research_confidence', 0.0):.3f}",
+            conf_blk.get("sufficiency_label", ""),
+        )
 
-        st.markdown("#### 🔗 8. Event & Relationship Intelligence")
         if rels:
+            st.markdown("**Causal Event-to-Price Links**")
             for r in rels:
                 st.markdown(
                     f"- **{r.get('trigger_event')}** → {r.get('related_event')} "
                     f"`[{r.get('relationship_type')}, conf={r.get('confidence', 0):.2f}, {r.get('horizon')}]`"
                 )
-        else:
-            st.caption("No high-priority structural relationships triggered.")
 
-    with col_b2:
-        st.markdown("#### 🕒 9. Historical Comparison (Temporal Delta)")
-        st.info(delta_blk.get("summary", "No prior historical snapshot recorded."))
-
-        st.markdown("#### 🎯 11. Monitoring Priorities")
-        for p in priorities:
-            st.markdown(f"- {p}")
-
-    # Section 12: Evidence Register & Quality Limitations
-    with st.expander("🗂️ 12. Evidence Register, Extracted Events & Limitations", expanded=False):
         events = ev_reg.get("events", [])
         if events:
+            st.markdown("**Extracted Filings & Headlines**")
             df_ev = pd.DataFrame([
                 {
                     "Source": e.get("source"),
                     "Date": e.get("publication_date"),
-                    "Epistemic": e.get("epistemic_status"),
-                    "Direction": e.get("directional_impact"),
-                    "Conf": round(float(e.get("extraction_confidence", 0.0)), 2),
+                    "Type": e.get("epistemic_status"),
+                    "Impact": e.get("directional_impact"),
+                    "Conf": f"{float(e.get('extraction_confidence', 0.0)):.0%}",
                     "Headline": e.get("headline"),
                 }
                 for e in events
             ])
             st.dataframe(df_ev, use_container_width=True, hide_index=True)
-        else:
-            st.caption("No discrete filings or news events extracted in this cycle.")
 
-        lims = qc_blk.get("limitations", []) + qc_blk.get("warnings", [])
-        if lims:
-            st.markdown("**Quality Control Disclosures:**")
-            for lim in lims:
+        # Filter out noisy historical SEC filing age notices when a fresh filing is present
+        raw_lims = qc_blk.get("limitations", []) + qc_blk.get("warnings", [])
+        has_fresh_sec = any(
+            str(e.get("source", "")).startswith("SEC") and float(e.get("age_hours", 999)) <= 72
+            for e in events
+        )
+        clean_lims = [
+            lim for lim in raw_lims
+            if not (has_fresh_sec and "Stale item from SEC EDGAR" in lim)
+        ]
+        if clean_lims:
+            st.markdown("**Data Feed Notices:**")
+            for lim in clean_lims:
                 st.caption(f"• {lim}")
 
-    # Fleet Persistent Memory & Hypothesis Lifecycle Tracker (SQLite Primary + Cloud JSON Fallback)
-    with st.expander("🗄️ Fleet Persistent Memory & Hypothesis Ledger", expanded=False):
+    # 3G. Fleet Persistent Memory & Hypothesis Ledger
+    with st.expander("🗄️ Fleet Prediction Tracker & Historical Memory", expanded=False):
         has_sqlite = not (df_hyps.empty and df_assess.empty)
 
         if has_sqlite:
             if not df_hyps.empty:
-                st.markdown("**Tracked Fleet Hypotheses (Open / Confirmed / Falsified / Expired)**")
+                st.markdown("**Tracked Fleet Predictions (Open / Confirmed / Falsified / Expired)**")
                 st.dataframe(
                     df_hyps[[
                         "ticker", "created_at_utc", "expected_direction", "baseline_price",
@@ -374,7 +540,7 @@ def render_research_intelligence_panel(
                     hide_index=True,
                 )
             else:
-                st.caption("No SQLite hypotheses recorded across the fleet yet.")
+                st.caption("No SQLite predictions recorded across the fleet yet.")
 
             if not df_assess.empty:
                 t_hist = df_assess[df_assess["ticker"] == selected_ticker]
@@ -389,7 +555,7 @@ def render_research_intelligence_panel(
                         hide_index=True,
                     )
         else:
-            st.caption("☁️ Cloud Mode: Displaying active hypotheses across all synced briefings (local SQLite DB resides on VPS).")
+            st.caption("☁️ Cloud Mode: Showing active predictions across all synced briefings (full history resides on VPS).")
 
             all_cloud_hyps = []
             all_resolved_hyps = []
@@ -401,9 +567,9 @@ def render_research_intelligence_panel(
                         "Created (UTC)": b_item.get("generated_at_utc", "N/A"),
                         "Expires": h.get("expires_at_utc", h.get("horizon", "7d")),
                         "Direction": h.get("expected_direction", "N/A"),
-                        "Confidence": round(float(h.get("confidence", 0.0)), 2),
+                        "Confidence": f"{float(h.get('confidence', 0.0)):.0%}",
                         "Status": h.get("status", "OPEN"),
-                        "Description": h.get("description", ""),
+                        "Prediction": h.get("description", ""),
                     })
                 for r_h in b_sec.get("9_historical_comparison", {}).get("resolved_hypotheses", []):
                     row_copy = dict(r_h)
@@ -411,29 +577,14 @@ def render_research_intelligence_panel(
                     all_resolved_hyps.append(row_copy)
 
             if all_cloud_hyps:
-                st.markdown("**Active Fleet Hypotheses (All Synced Tickers)**")
+                st.markdown("**Active 7-Day Predictions (All Synced Stocks)**")
                 st.dataframe(pd.DataFrame(all_cloud_hyps), use_container_width=True, hide_index=True)
             else:
-                st.caption("No active hypotheses across the fleet in the current briefing cycle.")
+                st.caption("No active 7-day event predictions across the fleet in the current cycle.")
 
             if all_resolved_hyps:
-                st.markdown("**Recently Resolved Fleet Hypotheses**")
+                st.markdown("**Recently Resolved Predictions**")
                 st.dataframe(pd.DataFrame(all_resolved_hyps), use_container_width=True, hide_index=True)
-
-            st.markdown(f"**Latest Synced Assessment Snapshot ({selected_ticker})**")
-            macro_blk = ev_reg.get("macro", {})
-            price_blk = ev_reg.get("price_action", {})
-            latest_snap = [{
-                "Ticker": selected_ticker,
-                "Assessed (UTC)": b.get("generated_at_utc", "N/A"),
-                "Direction": b.get("quant_direction", "N/A"),
-                "Alignment": b.get("quantamental_alignment", "N/A"),
-                "Confidence": round(float(conf_blk.get("overall_research_confidence", 0.0)), 3),
-                "Contradictions": len(contras),
-                "Macro Regime": macro_blk.get("regime", "UNKNOWN"),
-                "Latest Close": price_blk.get("latest_close", "N/A"),
-            }]
-            st.dataframe(pd.DataFrame(latest_snap), use_container_width=True, hide_index=True)
 
     # Export / Download Controls
     st.markdown("#### 📥 Export Briefing Artifacts")
