@@ -1627,32 +1627,29 @@ def generate_tactical_alerts(roll_df, global_metrics, margin_util, phys_df):
 
     return alerts
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=60)
 def load_saved_overrides():
-    """Reads persisted Emergency Overrides from Google Sheets so refreshes don't wipe them."""
+    """Reads persisted Emergency Overrides from Google Sheets. Returns (is_halted, sizing_mult, updated_at)."""
     try:
         credentials = st.secrets["gcp_service_account"]
         gc = gspread.service_account_from_dict(credentials)
         sh = gc.open("Angel_Bot_Logs")
         val = sh.worksheet("Overrides").acell('A1').value
         if val:
-            directives = json.loads(val).get("global_directives", {})
+            state = json.loads(val)
+            directives = state.get("global_directives", {})
             is_halted = directives.get("active_regime") == "EMERGENCY_HALT"
-            sizing_mult = float(np.clip(float(directives.get("sizing_multiplier", 1.0)), 0.0, 2.0))
-            return is_halted, round(sizing_mult, 1)
-    except Exception:
-        pass
-    return False, 1.0
+            raw_mult = float(directives.get("sizing_multiplier", 1.0))
+            sizing_mult = float(np.clip(raw_mult, 0.2, 2.0))
+            updated_at = directives.get("updated_at_utc", "Unknown")
+            return is_halted, round(sizing_mult, 1), updated_at, raw_mult
+    except Exception as e:
+        st.sidebar.warning(f"⚠️ Could not read Overrides sheet: {e}")
+    return False, 1.0, "Default", 1.0
+
 
 def transmit_manual_directives(is_halted, manual_sizing_multiplier):
-    payload_str = json.dumps({
-        "global_directives": {
-            "active_regime": "EMERGENCY_HALT" if is_halted else "STABLE",
-            "sizing_multiplier": round(float(manual_sizing_multiplier), 1)
-        }
-    }, indent=4)
-    if 'last_transmitted_payload' in st.session_state and st.session_state['last_transmitted_payload'] == payload_str:
-        return
+    """Explicitly persists manual overrides to Google Sheets while preserving other keys in Overrides!A1."""
     try:
         credentials = st.secrets["gcp_service_account"]
         gc = gspread.service_account_from_dict(credentials)
@@ -1661,11 +1658,26 @@ def transmit_manual_directives(is_halted, manual_sizing_multiplier):
             worksheet = sh.worksheet("Overrides")
         except gspread.exceptions.WorksheetNotFound:
             worksheet = sh.add_worksheet(title="Overrides", rows="10", cols="5")
-        worksheet.update(range_name='A1', values=[[payload_str]])
-        st.session_state['last_transmitted_payload'] = payload_str
+
+        # Read-modify-write so ticker_overrides / asset_lifecycle are never clobbered
+        existing_val = worksheet.acell('A1').value
+        state = json.loads(existing_val) if existing_val else {}
+        if not isinstance(state, dict):
+            state = {}
+
+        state["global_directives"] = {
+            "active_regime": "EMERGENCY_HALT" if is_halted else "STABLE",
+            "sizing_multiplier": round(float(np.clip(manual_sizing_multiplier, 0.2, 2.0)), 1),
+            "updated_at_utc": datetime.now(pytz.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "updated_by": "Mission_Control"
+        }
+
+        worksheet.update(range_name='A1', values=[[json.dumps(state, indent=4)]])
         load_saved_overrides.clear()
+        return True
     except Exception as e:
         st.error(f"Agent Comms Failure: Could not write to Google Sheets. {e}")
+        return False
 
 def format_log_line(line):
     clean_line = line.replace("<", "&lt;").replace(">", "&gt;")
@@ -2388,37 +2400,59 @@ with st.sidebar:
     auto_refresh = st.toggle("Enable Auto-Refresh (60s)", value=True, key="auto_refresh_state")
     st.divider()
     st.subheader("🚨 Emergency Overrides")
-    st.caption("Manual intervention only. Overrides Trading Agent autonomy.")
+    st.caption("Manual intervention only. Changes are NOT sent until you click Apply.")
 
-    if 'sys_halt_state' not in st.session_state or 'sys_sizing_state' not in st.session_state:
-        saved_halt, saved_sizing = load_saved_overrides()
-        st.session_state['sys_halt_state'] = saved_halt
-        st.session_state['sys_sizing_state'] = saved_sizing
-        # Prime last_transmitted_payload so initial load doesn't trigger a redundant Sheets write
-        st.session_state['last_transmitted_payload'] = json.dumps({
-            "global_directives": {
-                "active_regime": "EMERGENCY_HALT" if saved_halt else "STABLE",
-                "sizing_multiplier": round(float(saved_sizing), 1)
-            }
-        }, indent=4)
+    saved_halt, saved_sizing, saved_ts, raw_sheet_mult = load_saved_overrides()
 
-    sys_halt = st.checkbox("🛑 HALT ALL NEW ENTRIES", key="sys_halt_state")
-    sys_sizing = st.slider("Global Sizing Multiplier", 0.0, 2.0, step=0.1, key="sys_sizing_state")
-    transmit_manual_directives(sys_halt, sys_sizing)
+    # Surface active overrides or a stale 0.0x immediately
+    if saved_halt:
+        st.error(f"🛑 **ACTIVE HALT** in Sheets (Updated: {saved_ts})")
+    elif raw_sheet_mult <= 0.0:
+        st.error("⚠️ **STALE 0.0x DETECTED** in Overrides!A1 — click Reset 1.0x below.")
+    elif raw_sheet_mult != 1.0:
+        st.warning(f"⚠️ **Cloud Cap Active:** {raw_sheet_mult:.1f}x (Updated: {saved_ts})")
+    else:
+        st.success("🟢 Cloud Directive: STABLE (1.0x)")
+
+    with st.form("emergency_overrides_form"):
+        form_halt = st.checkbox("🛑 HALT ALL NEW ENTRIES", value=saved_halt)
+        form_sizing = st.slider(
+            "Global Sizing Multiplier",
+            min_value=0.2,
+            max_value=2.0,
+            value=saved_sizing,
+            step=0.1,
+            help="Use the HALT checkbox above to stop entries (0.0x is disabled here to prevent silent halts)."
+        )
+        col_apply, col_reset = st.columns(2)
+        apply_clicked = col_apply.form_submit_button("Apply", type="primary", use_container_width=True)
+        reset_clicked = col_reset.form_submit_button("Reset 1.0x", use_container_width=True)
+
+    if apply_clicked:
+        if transmit_manual_directives(form_halt, form_sizing):
+            st.toast(f"Overrides transmitted: {'HALT' if form_halt else 'STABLE'} @ {form_sizing:.1f}x")
+            st.rerun()
+    elif reset_clicked:
+        if transmit_manual_directives(False, 1.0):
+            st.toast("Overrides reset to STABLE @ 1.0x")
+            st.rerun()
+
     st.divider()
     st.subheader("🔮 Projection Tuning")
-    
+
     # --- FIX: Dynamic CAGR Projection Toggle ---
     cagr_source = st.radio(
-        "Forecast Baseline", 
+        "Forecast Baseline",
         ["28-Day Regime (Recent)", "All-Time (Lifetime)", "Manual Override"],
         index=0,
         help="Select which CAGR to feed into the 20-year projections and Monte Carlo simulations."
     )
-    
+
     manual_cagr = st.slider("Manual CAGR %", 0, 100, 25) / 100 if cagr_source == "Manual Override" else 0.0
-    
-    if st.button("Force Refresh Now", type="primary"): st.cache_data.clear(); st.rerun()
+
+    if st.button("Force Refresh Now", type="primary"):
+        st.cache_data.clear()
+        st.rerun()
 
 # === DASHBOARD LOGIC ===
 api = init_alpaca()
