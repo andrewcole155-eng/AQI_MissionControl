@@ -131,6 +131,116 @@ def init_alpaca():
         st.error(f"Alpaca Connection Error: {e}")
         return None
 
+REDIS_OVERRIDES_KEY = "aqi:control:overrides"
+REDIS_GA_GATES_KEY = "aqi:control:ga_gates"
+REDIS_STREAM_NAME = "aqi_signals_live"
+TRADING_STATE_LOCAL_PATH = os.path.join(ROOT_DIR, 'trading_state.json')
+CANONICAL_SIGNALS_LOCAL_PATH = os.path.join(OBSERVATIONS_DIR, 'canonical_signals.json')
+
+@st.cache_resource
+def init_redis():
+    """Non-blocking connection to aqi-redis for low-latency control plane & signal freshness checks."""
+    try:
+        import redis
+        redis_host = os.environ.get("REDIS_HOST", "aqi-redis")
+        client = redis.Redis(host=redis_host, port=6379, db=0, decode_responses=True, socket_connect_timeout=1.5)
+        client.ping()
+        return client
+    except Exception:
+        return None
+
+
+def check_pipeline_freshness(inference_state=None):
+    """
+    Dead-Man's-Switch audit for the daily 22:10 AEST inference pipeline & Cole Pulse macro telemetry.
+    Enforces a 26h threshold Tuesday-Saturday AEST (74h across the weekend into Monday).
+    Returns a list of dict alerts: [{'level': 'error'|'warning', 'msg': str}].
+    """
+    alerts = []
+    now_utc = datetime.now(pytz.utc)
+    us_now = now_utc.astimezone(pytz.timezone('US/Eastern'))
+    # Allow 74h across Friday morning -> Monday pre-market; 26h on standard trading days
+    max_signal_age_h = 74.0 if us_now.weekday() in (0, 6) else 26.0
+
+    newest_sig_dt = None
+    sig_source = "NONE"
+
+    # 1. Check Redis Stream (Primary Signal Hub)
+    r_client = init_redis()
+    if r_client is not None:
+        try:
+            raw_msgs = r_client.xrevrange(REDIS_STREAM_NAME, count=12)
+            for _, msg_data in raw_msgs:
+                payload_str = msg_data.get("payload")
+                if not payload_str:
+                    continue
+                sig_dict = json.loads(payload_str)
+                ts_str = (
+                    sig_dict.get("market_data_timestamp")
+                    or sig_dict.get("timing", {}).get("market_data_timestamp_utc")
+                )
+                if ts_str:
+                    dt = pd.to_datetime(ts_str, utc=True).to_pydatetime()
+                    if newest_sig_dt is None or dt > newest_sig_dt:
+                        newest_sig_dt = dt
+                        sig_source = "Redis (aqi_signals_live)"
+        except Exception:
+            pass
+
+    # 2. Fallback: Local canonical_signals.json
+    if newest_sig_dt is None and os.path.exists(CANONICAL_SIGNALS_LOCAL_PATH):
+        try:
+            mtime_dt = datetime.fromtimestamp(os.path.getmtime(CANONICAL_SIGNALS_LOCAL_PATH), tz=pytz.utc)
+            newest_sig_dt = mtime_dt
+            sig_source = "Disk (canonical_signals.json)"
+        except Exception:
+            pass
+
+    # 3. Fallback: Cloud Inference_State timestamp
+    if newest_sig_dt is None and isinstance(inference_state, dict) and inference_state:
+        ts_cand = inference_state.get("timestamp_utc") or inference_state.get("generated_at")
+        if ts_cand:
+            try:
+                newest_sig_dt = pd.to_datetime(ts_cand, utc=True).to_pydatetime()
+                sig_source = "Sheets (Inference_State)"
+            except Exception:
+                pass
+
+    if newest_sig_dt is None:
+        alerts.append({
+            "level": "error",
+            "msg": "🚨 **DEAD-MAN'S SWITCH — NO SIGNALS FOUND:** Could not verify a valid signal timestamp in Redis, canonical_signals.json, or Sheets. Check `Quantum_Analysis_V11_1.py` (`cron_quantum_1.log`)."
+        })
+    else:
+        age_h = (now_utc - newest_sig_dt).total_seconds() / 3600.0
+        if age_h > max_signal_age_h:
+            alerts.append({
+                "level": "error",
+                "msg": f"🚨 **DEAD-MAN'S SWITCH — STALE INFERENCE ({age_h:.1f}h > {max_signal_age_h:.0f}h limit):** Latest signal from {sig_source} is dated `{newest_sig_dt.strftime('%Y-%m-%d %H:%M UTC')}`. Check `22:10 AEST` daily inference run."
+            })
+
+    # 4. Check Cole Pulse Macro Telemetry freshness
+    macro_candidates = [
+        os.path.join(ROOT_DIR, 'Informational_Analysis', 'aqi_macro_telemetry.json'),
+        os.path.join(OBSERVATIONS_DIR, 'aqi_macro_telemetry.json'),
+    ]
+    macro_path = next((p for p in macro_candidates if os.path.exists(p)), None)
+    if macro_path:
+        try:
+            with open(macro_path, 'r') as mf:
+                m_ts = json.load(mf).get("timestamp_utc")
+            if m_ts:
+                m_age_d = (now_utc - pd.to_datetime(m_ts, utc=True).to_pydatetime()).total_seconds() / 86400.0
+                if m_age_d > 14.0:
+                    alerts.append({
+                        "level": "warning",
+                        "msg": f"⚠️ **MACRO TELEMETRY AGING ({m_age_d:.1f}d old):** `aqi_macro_telemetry.json` has not refreshed in over 14 days. Verify `0_ColePulse_Briefing.py` schedule."
+                    })
+        except Exception:
+            pass
+
+    return alerts
+
 # --- NEW: TIMESCALEDB FAST TELEMETRY ADAPTER ---
 @st.cache_data(ttl=30)
 def fetch_timescaledb_telemetry():
@@ -258,37 +368,52 @@ def read_bot_logs():
     except Exception as e:
         return [f"Google Sheets Error: {e}"]
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=30)
 def get_cloud_telemetry():
-    """Reads distributed states from the Google Sheets bridge."""
+    """
+    Loads authoritative Trading Agent state from local shared volume (/app/trading_state.json) first,
+    falling back to Google Sheets only if local files are unavailable.
+    """
+    trading_state, inference_state, offline_state = {}, {}, {}
+
+    # 1. Primary Authoritative Trading State: Shared Disk Volume
+    if os.path.exists(TRADING_STATE_LOCAL_PATH):
+        try:
+            with open(TRADING_STATE_LOCAL_PATH, 'r') as tf:
+                trading_state = json.load(tf)
+        except Exception:
+            trading_state = {}
+
+    # 2. Supplement Inference & Offline Metrics (and fallback Trading_State) from Sheets
     try:
         credentials = st.secrets["gcp_service_account"]
         gc = gspread.service_account_from_dict(credentials)
         sh = gc.open("Angel_Bot_Logs")
-        
-        # 1. Get Trading Agent State
-        try:
-            trading_str = sh.worksheet("Trading_State").acell('A1').value
-            trading_state = json.loads(trading_str) if trading_str else {}
-        except Exception: trading_state = {}
 
-        # 2. Get Daily Inference State
+        if not trading_state:
+            try:
+                trading_str = sh.worksheet("Trading_State").acell('A1').value
+                trading_state = json.loads(trading_str) if trading_str else {}
+            except Exception:
+                trading_state = {}
+
         try:
             inference_str = "".join(sh.worksheet("Inference_State").col_values(1))
             inference_state = json.loads(inference_str) if inference_str else {}
-        except Exception: inference_state = {}
-            
-        # 3. Get Offline Institutional Metrics (DSR/PBO)
+        except Exception:
+            inference_state = {}
+
         try:
             offline_str = sh.worksheet("Offline_Metrics").acell('A1').value
             offline_state = json.loads(offline_str) if offline_str else {}
-        except Exception: offline_state = {}
+        except Exception:
+            offline_state = {}
 
-        return trading_state, inference_state, offline_state
-        
     except Exception as e:
-        st.warning(f"Telemetry Sync Warning: {e}")
-        return {}, {}, {}
+        if not trading_state:
+            st.warning(f"Telemetry Sync Warning: {e}")
+
+    return trading_state, inference_state, offline_state
 
 @st.cache_data(ttl=3600)
 def get_cached_trading_days(_api, lookback_days=45):
@@ -1627,56 +1752,103 @@ def generate_tactical_alerts(roll_df, global_metrics, margin_util, phys_df):
 
     return alerts
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=30)
 def load_saved_overrides():
-    """Reads persisted Emergency Overrides from Google Sheets. Returns (is_halted, sizing_mult, updated_at)."""
-    try:
-        credentials = st.secrets["gcp_service_account"]
-        gc = gspread.service_account_from_dict(credentials)
-        sh = gc.open("Angel_Bot_Logs")
-        val = sh.worksheet("Overrides").acell('A1').value
-        if val:
-            state = json.loads(val)
-            directives = state.get("global_directives", {})
-            is_halted = directives.get("active_regime") == "EMERGENCY_HALT"
-            raw_mult = float(directives.get("sizing_multiplier", 1.0))
-            sizing_mult = float(np.clip(raw_mult, 0.2, 2.0))
-            updated_at = directives.get("updated_at_utc", "Unknown")
-            return is_halted, round(sizing_mult, 1), updated_at, raw_mult
-    except Exception as e:
-        st.sidebar.warning(f"⚠️ Could not read Overrides sheet: {e}")
+    """
+    Reads persisted Emergency Overrides from Redis (primary) or Google Sheets (fallback).
+    Returns (is_halted, sizing_mult, updated_at, raw_mult).
+    """
+    state = None
+    r_client = init_redis()
+    if r_client is not None:
+        try:
+            raw_redis = r_client.get(REDIS_OVERRIDES_KEY)
+            if raw_redis:
+                state = json.loads(raw_redis)
+        except Exception:
+            state = None
+
+    if state is None:
+        try:
+            credentials = st.secrets["gcp_service_account"]
+            gc = gspread.service_account_from_dict(credentials)
+            sh = gc.open("Angel_Bot_Logs")
+            val = sh.worksheet("Overrides").acell('A1').value
+            if val:
+                state = json.loads(val)
+        except Exception as e:
+            st.sidebar.warning(f"⚠️ Could not read Overrides: {e}")
+
+    if isinstance(state, dict):
+        directives = state.get("global_directives", {})
+        expires_str = directives.get("expires_at_utc")
+        if expires_str:
+            try:
+                exp_dt = pd.to_datetime(expires_str, utc=True).to_pydatetime()
+                if datetime.now(pytz.utc) >= exp_dt:
+                    return False, 1.0, "Expired -> Reverted 1.0x", 1.0
+            except Exception:
+                pass
+
+        is_halted = directives.get("active_regime") == "EMERGENCY_HALT"
+        raw_mult = float(directives.get("sizing_multiplier", 1.0))
+        sizing_mult = float(np.clip(raw_mult, 0.2, 2.0))
+        updated_at = directives.get("updated_at_utc", "Unknown")
+        return is_halted, round(sizing_mult, 1), updated_at, raw_mult
+
     return False, 1.0, "Default", 1.0
 
 
-def transmit_manual_directives(is_halted, manual_sizing_multiplier):
-    """Explicitly persists manual overrides to Google Sheets while preserving other keys in Overrides!A1."""
+def transmit_manual_directives(is_halted, manual_sizing_multiplier, pin_indefinitely=False):
+    """
+    Persists manual overrides to Redis (aqi:control:overrides) AND Google Sheets (Overrides!A1)
+    using read-modify-write so ticker_overrides / asset_lifecycle are never overwritten.
+    """
+    now_utc = datetime.now(pytz.utc)
+    is_non_default = bool(is_halted or abs(float(manual_sizing_multiplier) - 1.0) > 1e-4)
+    expires_utc = (
+        None if (pin_indefinitely or not is_non_default)
+        else (now_utc + timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    )
+
     try:
         credentials = st.secrets["gcp_service_account"]
         gc = gspread.service_account_from_dict(credentials)
         sh = gc.open("Angel_Bot_Logs")
         try:
             worksheet = sh.worksheet("Overrides")
+            existing_val = worksheet.acell('A1').value
+            state = json.loads(existing_val) if existing_val else {}
         except gspread.exceptions.WorksheetNotFound:
             worksheet = sh.add_worksheet(title="Overrides", rows="10", cols="5")
+            state = {}
 
-        # Read-modify-write so ticker_overrides / asset_lifecycle are never clobbered
-        existing_val = worksheet.acell('A1').value
-        state = json.loads(existing_val) if existing_val else {}
         if not isinstance(state, dict):
             state = {}
 
         state["global_directives"] = {
             "active_regime": "EMERGENCY_HALT" if is_halted else "STABLE",
             "sizing_multiplier": round(float(np.clip(manual_sizing_multiplier, 0.2, 2.0)), 1),
-            "updated_at_utc": datetime.now(pytz.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "updated_at_utc": now_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "expires_at_utc": expires_utc,
             "updated_by": "Mission_Control"
         }
+        payload_str = json.dumps(state, indent=4)
 
-        worksheet.update(range_name='A1', values=[[json.dumps(state, indent=4)]])
+        # 1. Fast Control Plane: Redis
+        r_client = init_redis()
+        if r_client is not None:
+            try:
+                r_client.set(REDIS_OVERRIDES_KEY, payload_str)
+            except Exception:
+                pass
+
+        # 2. Audit & Fallback Mirror: Google Sheets
+        worksheet.update(range_name='A1', values=[[payload_str]])
         load_saved_overrides.clear()
         return True
     except Exception as e:
-        st.error(f"Agent Comms Failure: Could not write to Google Sheets. {e}")
+        st.error(f"Agent Comms Failure: Could not write Overrides. {e}")
         return False
 
 def format_log_line(line):
@@ -2404,11 +2576,10 @@ with st.sidebar:
 
     saved_halt, saved_sizing, saved_ts, raw_sheet_mult = load_saved_overrides()
 
-    # Surface active overrides or a stale 0.0x immediately
     if saved_halt:
-        st.error(f"🛑 **ACTIVE HALT** in Sheets (Updated: {saved_ts})")
+        st.error(f"🛑 **ACTIVE HALT** (Updated: {saved_ts})")
     elif raw_sheet_mult <= 0.0:
-        st.error("⚠️ **STALE 0.0x DETECTED** in Overrides!A1 — click Reset 1.0x below.")
+        st.error("⚠️ **STALE 0.0x DETECTED** — click Reset 1.0x below.")
     elif raw_sheet_mult != 1.0:
         st.warning(f"⚠️ **Cloud Cap Active:** {raw_sheet_mult:.1f}x (Updated: {saved_ts})")
     else:
@@ -2422,25 +2593,25 @@ with st.sidebar:
             max_value=2.0,
             value=saved_sizing,
             step=0.1,
-            help="Use the HALT checkbox above to stop entries (0.0x is disabled here to prevent silent halts)."
+            help="Use the HALT checkbox above to freeze entries (0.0x is disabled here to prevent silent halts)."
         )
+        form_pin = st.checkbox("Pin override beyond 24h", value=False)
         col_apply, col_reset = st.columns(2)
         apply_clicked = col_apply.form_submit_button("Apply", type="primary", use_container_width=True)
         reset_clicked = col_reset.form_submit_button("Reset 1.0x", use_container_width=True)
 
     if apply_clicked:
-        if transmit_manual_directives(form_halt, form_sizing):
+        if transmit_manual_directives(form_halt, form_sizing, pin_indefinitely=form_pin):
             st.toast(f"Overrides transmitted: {'HALT' if form_halt else 'STABLE'} @ {form_sizing:.1f}x")
             st.rerun()
     elif reset_clicked:
-        if transmit_manual_directives(False, 1.0):
+        if transmit_manual_directives(False, 1.0, pin_indefinitely=False):
             st.toast("Overrides reset to STABLE @ 1.0x")
             st.rerun()
 
     st.divider()
     st.subheader("🔮 Projection Tuning")
 
-    # --- FIX: Dynamic CAGR Projection Toggle ---
     cagr_source = st.radio(
         "Forecast Baseline",
         ["28-Day Regime (Recent)", "All-Time (Lifetime)", "Manual Override"],
@@ -2521,17 +2692,26 @@ if account:
     equity_positions = [p for p in positions if p.get('symbol') not in TIER2_SLEEVE_TICKERS] if positions else []
     sleeve_positions = [p for p in positions if p.get('symbol') in TIER2_SLEEVE_TICKERS] if positions else []
 
+    # --- EXACT PARITY WITH compute_open_portfolio_heat_pct() IN ALPACA_Trading_Bot_REAL_V11.py ---
     total_var = 0.0
     saved_t_states_top = trading_state.get("trade_states", trading_state) if isinstance(trading_state, dict) else {}
     if equity_positions:
         for p in equity_positions:
             sym = p['symbol']
             t_st = saved_t_states_top.get(sym, {}) if isinstance(saved_t_states_top, dict) else {}
-            if t_st.get("runner_active") or str(t_st.get("max_ratchet_tag", "BASE")) != "BASE":
+            locked_sl = t_st.get("locked_sl_pnl_pct")
+            ratchet_tag = str(t_st.get("max_ratchet_tag", "BASE"))
+
+            # Positions past breakeven (runner or positive locked stop) carry 0% open stop risk
+            if t_st.get("runner_active", False) or ratchet_tag != "BASE" or (locked_sl is not None and float(locked_sl) >= 0.0):
                 continue
+
             mv = abs(float(p['market_value']))
-            current_atr = json_signals.get(sym, {}).get("atr_norm", 0.03) if sym in json_signals and isinstance(json_signals[sym], dict) else 0.03
-            total_var += mv * float(np.clip(current_atr * 1.50, 0.025, 0.100))
+            entry_atr = float(t_st.get("entry_atr", json_signals.get(sym, {}).get("atr_norm", 0.03) if isinstance(json_signals.get(sym), dict) else 0.03))
+            base_sl_pct = float(np.clip(entry_atr * 1.50, 0.025, 0.100))
+            sizing_stop = max(base_sl_pct, float(t_st.get("sizing_stop_pct", base_sl_pct)))
+            eff_stop_risk_pct = abs(float(locked_sl)) if (locked_sl is not None and float(locked_sl) < 0.0) else sizing_stop
+            total_var += mv * eff_stop_risk_pct
 
     var_pct = (total_var / equity) * 100 if equity > 0 else 0.0
 
@@ -2540,6 +2720,13 @@ if account:
     col_alpha.metric("Daily Alpha (vs SPY)", f"{daily_alpha:+.2f}%", f"SPY: {spy_return:+.2f}%", delta_color="normal")
     col3.metric("Buying Power", f"${buying_power:,.2f}")
     col_var.metric("Open Heat (Cap 16%)", f"${total_var:,.2f}", f"{var_pct:.2f}% / 16% Eq", delta_color="inverse")
+
+    # --- PIPELINE DEAD-MAN'S-SWITCH BANNER ---
+    for p_alert in check_pipeline_freshness(inference_state):
+        if p_alert["level"] == "error":
+            st.error(p_alert["msg"])
+        else:
+            st.warning(p_alert["msg"])
 
     logs = read_bot_logs()
     last_run_str, last_run_dt, parsed_signals, watchlist_data, conviction_data, model_health, neo4j_status = parse_latest_run_logic(logs, inference_state, df_ex)
@@ -3013,42 +3200,53 @@ with tab1:
                 entry = float(p['avg_entry_price'])
                 current = float(p['current_price'])
                 qty = abs(float(p['qty']))
-                
+
                 t_state = saved_t_states.get(sym, {}) if isinstance(saved_t_states, dict) else {}
                 current_atr = float(t_state.get("entry_atr", conviction_data.get(sym, {}).get("ATR", 0.03) if conviction_data else 0.03))
                 current_atr = float(np.clip(current_atr, 0.01, 0.12))
 
-                # Synced with Bot V11: Bounded Initial SL (2.5% - 10.0%) & Asymmetric TP (Long 3.0x/18%, Short 2.25x/15%)
                 base_sl = float(np.clip(current_atr * 1.50, 0.025, 0.100))
                 active_tp = float(np.clip(current_atr * (3.00 if side == 'long' else 2.25), 0.045, 0.180 if side == 'long' else 0.150))
-                
+
+                locked_sl_pct = t_state.get("locked_sl_pnl_pct")
+                eff_sl_pnl_pct = float(locked_sl_pct) if locked_sl_pct is not None else -base_sl
+                runner_active = bool(t_state.get("runner_active", False))
+
                 if side == 'long':
-                    sl, tp = entry * (1 - base_sl), entry * (1 + active_tp)
-                    progress = max(0.0, min(1.0, (current - sl) / (tp - sl)))
+                    sl = entry * (1.0 + eff_sl_pnl_pct)
+                    tp = entry * (1.0 + active_tp)
+                    denom = max(tp - sl, 1e-6)
+                    progress = 1.0 if (runner_active and current >= tp) else max(0.0, min(1.0, (current - sl) / denom))
                 else:
-                    sl, tp = entry * (1 + base_sl), entry * (1 - active_tp)
-                    progress = max(0.0, min(1.0, (sl - current) / (sl - tp)))
+                    sl = entry * (1.0 - eff_sl_pnl_pct)
+                    tp = entry * (1.0 - active_tp)
+                    denom = max(sl - tp, 1e-6)
+                    progress = 1.0 if (runner_active and current <= tp) else max(0.0, min(1.0, (sl - current) / denom))
 
                 ratchet_tag = str(t_state.get("max_ratchet_tag", "BASE"))
                 cfc_mult = float(t_state.get("cfc_mult", 1.0))
-                runner_active = bool(t_state.get("runner_active", False))
-                stop_status = f"🏃 {ratchet_tag}" if runner_active else (f"🛡️ {ratchet_tag}" if ratchet_tag != "BASE" else "BASE")
+                stop_status = f"🏃 {ratchet_tag} (${sl:.2f})" if runner_active else (
+                    f"🛡️ {ratchet_tag} (${sl:.2f})" if ratchet_tag != "BASE" else f"BASE (${sl:.2f})"
+                )
 
+                # Primary: Authoritative entry_time from trading_state.json; Fallback: closed orders list
                 days_held = 0
                 max_hold_display = 16 if is_monday_et else 15
-                if isinstance(orders, list):
+                entry_ts_raw = t_state.get("entry_time")
+                if not entry_ts_raw and isinstance(orders, list):
                     for o in orders:
                         if isinstance(o, dict) and o.get('symbol') == sym and o.get('status') == 'filled':
-                            filled_at = o.get('filled_at')
-                            if filled_at:
-                                try:
-                                    entry_date = pd.to_datetime(filled_at).tz_convert('UTC').date()
-                                    if trading_days_cal:
-                                        sessions = sum(1 for d in trading_days_cal if entry_date <= d <= current_date_utc)
-                                        days_held = max(0, sessions - 1)
-                                except Exception:
-                                    pass
+                            entry_ts_raw = o.get('filled_at')
                             break
+
+                if entry_ts_raw:
+                    try:
+                        entry_date = pd.to_datetime(entry_ts_raw, utc=True).date()
+                        if trading_days_cal:
+                            sessions = sum(1 for d in trading_days_cal if entry_date <= d <= current_date_utc)
+                            days_held = max(0, sessions - 1)
+                    except Exception:
+                        pass
 
                 pos_data.append({
                     "Ticker": sym, "Side": side.upper(), "Invested": entry * qty, "Qty": qty,
