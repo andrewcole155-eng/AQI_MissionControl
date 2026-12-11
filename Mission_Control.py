@@ -149,21 +149,19 @@ def init_redis():
     except Exception:
         return None
 
-
 def check_pipeline_freshness(inference_state=None):
     """
     Dead-Man's-Switch audit for the daily 22:10 AEST inference pipeline & Cole Pulse macro telemetry.
-    Enforces a 26h threshold Tuesday-Saturday AEST (74h across the weekend into Monday).
-    Returns a list of dict alerts: [{'level': 'error'|'warning', 'msg': str}].
+    Uses 26h weekday / 76h weekend limits on inference-run timestamps (48h / 96h if falling back to T-1 daily bar dates).
     """
     alerts = []
     now_utc = datetime.now(pytz.utc)
     us_now = now_utc.astimezone(pytz.timezone('US/Eastern'))
-    # Allow 74h across Friday morning -> Monday pre-market; 26h on standard trading days
-    max_signal_age_h = 74.0 if us_now.weekday() in (0, 6) else 26.0
+    is_weekend_or_mon = us_now.weekday() in (0, 5, 6)
 
     newest_sig_dt = None
     sig_source = "NONE"
+    is_bar_timestamp = False
 
     # 1. Check Redis Stream (Primary Signal Hub)
     r_client = init_redis()
@@ -175,48 +173,75 @@ def check_pipeline_freshness(inference_state=None):
                 if not payload_str:
                     continue
                 sig_dict = json.loads(payload_str)
-                ts_str = (
-                    sig_dict.get("market_data_timestamp")
-                    or sig_dict.get("timing", {}).get("market_data_timestamp_utc")
-                )
+                gen_ts = sig_dict.get("generated_at_utc") or sig_dict.get("metadata", {}).get("generated_at_utc")
+                mkt_ts = sig_dict.get("market_data_timestamp") or sig_dict.get("timing", {}).get("market_data_timestamp_utc")
+                ts_str = gen_ts or mkt_ts
                 if ts_str:
                     dt = pd.to_datetime(ts_str, utc=True).to_pydatetime()
                     if newest_sig_dt is None or dt > newest_sig_dt:
                         newest_sig_dt = dt
                         sig_source = "Redis (aqi_signals_live)"
+                        is_bar_timestamp = (gen_ts is None)
         except Exception:
             pass
 
-    # 2. Fallback: Local canonical_signals.json
-    if newest_sig_dt is None and os.path.exists(CANONICAL_SIGNALS_LOCAL_PATH):
-        try:
-            mtime_dt = datetime.fromtimestamp(os.path.getmtime(CANONICAL_SIGNALS_LOCAL_PATH), tz=pytz.utc)
-            newest_sig_dt = mtime_dt
-            sig_source = "Disk (canonical_signals.json)"
-        except Exception:
-            pass
+    # 2. Fallback: Local canonical_signals.json or model_inference_state.json
+    if newest_sig_dt is None:
+        for fname in ("canonical_signals.json", "model_inference_state.json"):
+            fpath = os.path.join(OBSERVATIONS_DIR, fname)
+            if os.path.exists(fpath):
+                try:
+                    with open(fpath, 'r') as f:
+                        d_json = json.load(f)
+                    ts_cand = d_json.get("generated_at_utc") or d_json.get("last_updated") or d_json.get("timestamp_utc")
+                    if ts_cand:
+                        newest_sig_dt = pd.to_datetime(ts_cand, utc=True).to_pydatetime()
+                    else:
+                        newest_sig_dt = datetime.fromtimestamp(os.path.getmtime(fpath), tz=pytz.utc)
+                    sig_source = f"Disk ({fname})"
+                    is_bar_timestamp = False
+                    break
+                except Exception:
+                    pass
 
-    # 3. Fallback: Cloud Inference_State timestamp
+    # 3. Fallback: Cloud Inference_State (Checks last_updated, generated_at_utc, timestamp_utc, and per-ticker last_inference_at)
     if newest_sig_dt is None and isinstance(inference_state, dict) and inference_state:
-        ts_cand = inference_state.get("timestamp_utc") or inference_state.get("generated_at")
+        ts_cand = (
+            inference_state.get("generated_at_utc")
+            or inference_state.get("last_updated")
+            or inference_state.get("timestamp_utc")
+            or inference_state.get("generated_at")
+        )
+        if not ts_cand:
+            t_map = inference_state.get("tickers") or inference_state.get("signals") or {}
+            if isinstance(t_map, dict):
+                t_dates = [
+                    v.get("last_inference_at") for v in t_map.values()
+                    if isinstance(v, dict) and v.get("last_inference_at")
+                ]
+                if t_dates:
+                    ts_cand = max(t_dates)
         if ts_cand:
             try:
                 newest_sig_dt = pd.to_datetime(ts_cand, utc=True).to_pydatetime()
                 sig_source = "Sheets (Inference_State)"
+                is_bar_timestamp = False
             except Exception:
                 pass
+
+    max_allowed_h = (96.0 if is_weekend_or_mon else 48.0) if is_bar_timestamp else (76.0 if is_weekend_or_mon else 26.0)
 
     if newest_sig_dt is None:
         alerts.append({
             "level": "error",
-            "msg": "🚨 **DEAD-MAN'S SWITCH — NO SIGNALS FOUND:** Could not verify a valid signal timestamp in Redis, canonical_signals.json, or Sheets. Check `Quantum_Analysis_V11_1.py` (`cron_quantum_1.log`)."
+            "msg": "🚨 **DEAD-MAN'S SWITCH — NO SIGNALS FOUND:** Could not verify a valid signal timestamp in Redis, local observations, or Sheets. Check `Quantum_Analysis_V11_1.py` (`cron_quantum_1.log`)."
         })
     else:
         age_h = (now_utc - newest_sig_dt).total_seconds() / 3600.0
-        if age_h > max_signal_age_h:
+        if age_h > max_allowed_h:
             alerts.append({
                 "level": "error",
-                "msg": f"🚨 **DEAD-MAN'S SWITCH — STALE INFERENCE ({age_h:.1f}h > {max_signal_age_h:.0f}h limit):** Latest signal from {sig_source} is dated `{newest_sig_dt.strftime('%Y-%m-%d %H:%M UTC')}`. Check `22:10 AEST` daily inference run."
+                "msg": f"🚨 **DEAD-MAN'S SWITCH — STALE INFERENCE ({age_h:.1f}h > {max_allowed_h:.0f}h limit):** Latest signal from {sig_source} is dated `{newest_sig_dt.strftime('%Y-%m-%d %H:%M UTC')}`. Check `22:10 AEST` daily inference run."
             })
 
     # 4. Check Cole Pulse Macro Telemetry freshness
@@ -371,20 +396,30 @@ def read_bot_logs():
 @st.cache_data(ttl=30)
 def get_cloud_telemetry():
     """
-    Loads authoritative Trading Agent state from local shared volume (/app/trading_state.json) first,
+    Loads authoritative Trading, Inference, and Offline Metrics states from local shared volumes first,
     falling back to Google Sheets only if local files are unavailable.
     """
     trading_state, inference_state, offline_state = {}, {}, {}
 
-    # 1. Primary Authoritative Trading State: Shared Disk Volume
-    if os.path.exists(TRADING_STATE_LOCAL_PATH):
-        try:
-            with open(TRADING_STATE_LOCAL_PATH, 'r') as tf:
-                trading_state = json.load(tf)
-        except Exception:
-            trading_state = {}
+    local_map = [
+        (TRADING_STATE_LOCAL_PATH, "trading"),
+        (os.path.join(OBSERVATIONS_DIR, "model_inference_state.json"), "inference"),
+        (os.path.join(OBSERVATIONS_DIR, "offline_metrics.json"), "offline"),
+    ]
+    for fpath, tag in local_map:
+        if os.path.exists(fpath):
+            try:
+                with open(fpath, 'r') as f:
+                    data = json.load(f)
+                if tag == "trading": trading_state = data
+                elif tag == "inference": inference_state = data
+                elif tag == "offline": offline_state = data
+            except Exception:
+                pass
 
-    # 2. Supplement Inference & Offline Metrics (and fallback Trading_State) from Sheets
+    if trading_state and inference_state and offline_state:
+        return trading_state, inference_state, offline_state
+
     try:
         credentials = st.secrets["gcp_service_account"]
         gc = gspread.service_account_from_dict(credentials)
@@ -397,17 +432,19 @@ def get_cloud_telemetry():
             except Exception:
                 trading_state = {}
 
-        try:
-            inference_str = "".join(sh.worksheet("Inference_State").col_values(1))
-            inference_state = json.loads(inference_str) if inference_str else {}
-        except Exception:
-            inference_state = {}
+        if not inference_state:
+            try:
+                inference_str = "".join(sh.worksheet("Inference_State").col_values(1))
+                inference_state = json.loads(inference_str) if inference_str else {}
+            except Exception:
+                inference_state = {}
 
-        try:
-            offline_str = sh.worksheet("Offline_Metrics").acell('A1').value
-            offline_state = json.loads(offline_str) if offline_str else {}
-        except Exception:
-            offline_state = {}
+        if not offline_state:
+            try:
+                offline_str = sh.worksheet("Offline_Metrics").acell('A1').value
+                offline_state = json.loads(offline_str) if offline_str else {}
+            except Exception:
+                offline_state = {}
 
     except Exception as e:
         if not trading_state:
