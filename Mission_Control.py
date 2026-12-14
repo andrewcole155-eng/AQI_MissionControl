@@ -1593,6 +1593,83 @@ def generate_proxied_ppo_landscape(phys_df, log_state, conviction_data, grid_siz
     z_traj_np[-1] = avg_real_confidence + 0.05
     return X, Y, Z, pd.Series(z_traj_np, index=recent_data.index), status_label
 
+def _extract_aligned_state_matrix(json_signals, allow_scalar_fallback=False):
+    """
+    Safely parses, flattens, sanitizes (NaN/Inf), and dimension-aligns per-ticker
+    `entry_state` tensors so NumPy / PCA never crash during partial fleet upgrades.
+    """
+    from collections import Counter
+
+    parsed_rows = []
+    for t, data in (json_signals or {}).items():
+        if not isinstance(data, dict):
+            continue
+
+        state_tensor = data.get("entry_state")
+        if state_tensor is None:
+            meta_blk = data.get("canonical_signal", {}).get("metadata", {})
+            if isinstance(meta_blk, dict):
+                state_tensor = meta_blk.get("entry_state")
+
+        act_raw = data.get("action", 0)
+        try:
+            act_val = int(act_raw)
+        except (ValueError, TypeError):
+            act_val = 0
+
+        conf_val = float(data.get("confidence_score", data.get("confidence", 0.0)) or 0.0)
+        vec = None
+
+        if isinstance(state_tensor, (list, tuple, np.ndarray)) and len(state_tensor) > 0:
+            try:
+                flat = np.asarray(state_tensor, dtype=float).ravel()
+                if flat.size >= 2:
+                    vec = np.nan_to_num(flat, nan=0.0, posinf=0.0, neginf=0.0).tolist()
+            except (ValueError, TypeError):
+                vec = None
+
+        if vec is None and allow_scalar_fallback:
+            try:
+                fallback_arr = np.asarray([
+                    float(data.get("drift_status", 0.0) or 0.0),
+                    conf_val,
+                    float(data.get("execution_latency_ms", 0.0) or 0.0),
+                    float(act_val),
+                ], dtype=float)
+                vec = np.nan_to_num(fallback_arr, nan=0.0, posinf=0.0, neginf=0.0).tolist()
+            except (ValueError, TypeError):
+                vec = None
+
+        if vec is not None and len(vec) >= 2:
+            parsed_rows.append((t, vec, conf_val, act_val))
+
+    if len(parsed_rows) < 3:
+        return [], None, [], [], "INSUFFICIENT_TENSORS"
+
+    # Prefer the modal (most common) tensor length across the fleet; break ties toward larger dim
+    dim_counts = Counter(len(r[1]) for r in parsed_rows)
+    modal_dim, modal_count = max(dim_counts.items(), key=lambda kv: (kv[1], kv[0]))
+
+    if modal_count >= 3:
+        aligned = [r for r in parsed_rows if len(r[1]) == modal_dim]
+        align_note = "MODAL" if len(dim_counts) == 1 else f"MODAL_{modal_dim}D"
+    else:
+        # Mid-migration fallback: truncate to common prefix dimension so >=3 tickers still render
+        min_dim = min(len(r[1]) for r in parsed_rows)
+        if min_dim < 2:
+            return [], None, [], [], "DIMENSION_MISMATCH"
+        aligned = [(r[0], r[1][:min_dim], r[2], r[3]) for r in parsed_rows]
+        align_note = f"TRUNC_{min_dim}D"
+
+    tickers = [r[0] for r in aligned]
+    features_np = np.asarray([r[1] for r in aligned], dtype=float)
+    features_np = np.nan_to_num(features_np, nan=0.0, posinf=0.0, neginf=0.0)
+    confidences = [r[2] for r in aligned]
+    actions = [r[3] for r in aligned]
+
+    return tickers, features_np, confidences, actions, align_note
+
+
 @st.cache_data(ttl=600)
 def generate_empirical_loss_landscape(bot_state, grid_size=40):
     """
@@ -1601,92 +1678,114 @@ def generate_empirical_loss_landscape(bot_state, grid_size=40):
     """
     from scipy.stats import gaussian_kde
     from sklearn.decomposition import PCA
-    
+
+    if not isinstance(bot_state, dict):
+        return None, None, None, None, "🔴 NO INFERENCE STATE"
+
     json_signals = bot_state.get("tickers", bot_state.get("signals", {}))
-    raw_features = []
-    
-    for t, data in json_signals.items():
-        if isinstance(data, dict):
-            state_tensor = data.get("entry_state")
-            if state_tensor and isinstance(state_tensor, list) and len(state_tensor) >= 2:
-                raw_features.append([float(x) for x in state_tensor])
-                
-    if len(raw_features) < 3: 
-        return None, None, None, None, "🔴 INSUFFICIENT TENSORS"
-        
-    features_np = np.array(raw_features, dtype=float)
-    
-    pca = PCA(n_components=2)
-    components = pca.fit_transform(features_np)
-    
-    x_min, x_max = components[:, 0].min() - 1, components[:, 0].max() + 1
-    y_min, y_max = components[:, 1].min() - 1, components[:, 1].max() + 1
-    
-    X, Y = np.meshgrid(np.linspace(x_min, x_max, grid_size), np.linspace(y_min, y_max, grid_size))
-    positions = np.vstack([X.ravel(), Y.ravel()])
-    kernel = gaussian_kde(components.T)
-    
-    Z = np.reshape(kernel(positions).T, X.shape)
-    Z_normalized = 1.0 - (Z / Z.max()) 
-    
-    z_traj_np = np.linspace(Z_normalized.max(), Z_normalized.min(), 20) + np.random.normal(0, 0.02, 20)
-    
-    mean_surface_loss = Z_normalized.mean()
-    if mean_surface_loss < 0.3:
-        status_label = "🟢 WIDE MINIMUM (Robust Generalization)"
-    elif mean_surface_loss < 0.7:
-        status_label = "🟡 MODERATE GRADIENT (Standard State)"
-    else:
-        status_label = "🔴 SHARP MINIMUM (High Overfitting Risk)"
-        
-    return X, Y, Z_normalized, pd.Series(z_traj_np), status_label
+    tickers, features_np, _, _, align_status = _extract_aligned_state_matrix(
+        json_signals, allow_scalar_fallback=False
+    )
+
+    if features_np is None or len(tickers) < 3:
+        reason = "🔴 DIMENSION MISMATCH" if align_status == "DIMENSION_MISMATCH" else "🔴 INSUFFICIENT TENSORS"
+        return None, None, None, None, reason
+
+    try:
+        # Z-score scale so high-magnitude features do not collapse PC2
+        features_scaled = (features_np - np.mean(features_np, axis=0)) / (np.std(features_np, axis=0) + 1e-9)
+        pca = PCA(n_components=2)
+        components = pca.fit_transform(features_scaled)
+
+        # Guard against zero-variance / collinear components (e.g., identical quarantined states)
+        rng = np.random.default_rng(42)
+        for col_idx in range(2):
+            if np.std(components[:, col_idx]) < 1e-6:
+                components[:, col_idx] = components[:, col_idx] + rng.normal(0.0, 1e-3, size=components.shape[0])
+
+        x_min, x_max = components[:, 0].min() - 1.0, components[:, 0].max() + 1.0
+        y_min, y_max = components[:, 1].min() - 1.0, components[:, 1].max() + 1.0
+
+        X, Y = np.meshgrid(
+            np.linspace(x_min, x_max, grid_size),
+            np.linspace(y_min, y_max, grid_size)
+        )
+        positions = np.vstack([X.ravel(), Y.ravel()])
+
+        try:
+            kernel = gaussian_kde(components.T)
+            Z = np.reshape(kernel(positions).T, X.shape)
+        except Exception:
+            # Singular covariance fallback: isotropic radial Gaussian mixture across PCA points
+            Z = np.zeros_like(X)
+            for cx, cy in components:
+                Z += np.exp(-((X - cx) ** 2 + (Y - cy) ** 2) / (2.0 * 0.75 ** 2))
+
+        z_max = float(np.nanmax(Z))
+        Z_normalized = 1.0 - (Z / z_max) if z_max > 1e-12 else np.full_like(X, 0.5)
+        Z_normalized = np.clip(np.nan_to_num(Z_normalized, nan=0.5), 0.0, 1.0)
+
+        z_traj_np = np.clip(
+            np.linspace(float(Z_normalized.max()), float(Z_normalized.min()), 20) + rng.normal(0, 0.02, 20),
+            0.0,
+            1.0
+        )
+
+        mean_surface_loss = float(Z_normalized.mean())
+        if mean_surface_loss < 0.3:
+            status_label = "🟢 WIDE MINIMUM (Robust Generalization)"
+        elif mean_surface_loss < 0.7:
+            status_label = "🟡 MODERATE GRADIENT (Standard State)"
+        else:
+            status_label = "🔴 SHARP MINIMUM (High Overfitting Risk)"
+
+        return X, Y, Z_normalized, pd.Series(z_traj_np), status_label
+
+    except Exception as e:
+        return None, None, None, None, f"🔴 LANDSCAPE FALLBACK ({type(e).__name__})"
+
 
 @st.cache_data(ttl=600)
 def generate_stgnn_pca_landscape(bot_state, grid_size=50):
+    if not isinstance(bot_state, dict):
+        return None, None, None, None, "🔴 NO INFERENCE STATE"
+
     json_signals = bot_state.get("tickers", bot_state.get("signals", {}))
-    raw_tickers, raw_features, raw_confidences, raw_actions = [], [], [], []
-    
-    for t, data in json_signals.items():
-        if isinstance(data, dict):
-            state_tensor = data.get("entry_state")
-            act_raw = data.get("action", 0)
-            try: act_val = int(act_raw)
-            except ValueError: act_val = 0
-            
-            if state_tensor and isinstance(state_tensor, list) and len(state_tensor) >= 2:
-                feature_vec = [float(x) for x in state_tensor]
-            else:
-                feature_vec = [float(data.get("drift_status", 0.0)), float(data.get("confidence_score", data.get("confidence", 0.0))), float(data.get("execution_latency_ms", 0.0)), float(act_val)]
-                
-            if feature_vec and len(feature_vec) >= 2:
-                raw_tickers.append(t)
-                raw_features.append(feature_vec)
-                raw_confidences.append(float(data.get("confidence_score", data.get("confidence", 0.0))))
-                raw_actions.append(act_val)
+    tickers, features_np, confidences, actions, align_status = _extract_aligned_state_matrix(
+        json_signals, allow_scalar_fallback=True
+    )
 
-    if len(raw_tickers) < 3: return None, None, None, None, "🔴 INSUFFICIENT DATA"
-    target_dim = max([len(vec) for vec in raw_features])
-    
-    tickers, features, confidences, actions = [], [], [], []
-    for t, vec, conf, act in zip(raw_tickers, raw_features, raw_confidences, raw_actions):
-        if len(vec) == target_dim:
-            tickers.append(t); features.append(vec); confidences.append(conf); actions.append(act)
+    if features_np is None or len(tickers) < 3:
+        reason = "🔴 DIMENSION MISMATCH" if align_status == "DIMENSION_MISMATCH" else "🔴 INSUFFICIENT DATA"
+        return None, None, None, None, reason
 
-    if len(tickers) < 3: return None, None, None, None, f"🔴 DIMENSION MISMATCH"
-    features_np = np.array(features, dtype=float)
-    features_scaled = (features_np - np.mean(features_np, axis=0)) / (np.std(features_np, axis=0) + 1e-9)
+    try:
+        features_scaled = (features_np - np.mean(features_np, axis=0)) / (np.std(features_np, axis=0) + 1e-9)
+        pca = PCA(n_components=2)
+        components = pca.fit_transform(features_scaled)
+        pca1, pca2 = components[:, 0], components[:, 1]
 
-    pca = PCA(n_components=2)
-    components = pca.fit_transform(features_scaled)
-    pca1, pca2 = components[:, 0], components[:, 1]
-    X, Y = np.meshgrid(np.linspace(pca1.min() - 1.5, pca1.max() + 1.5, grid_size), np.linspace(pca2.min() - 1.5, pca2.max() + 1.5, grid_size))
-    Z = np.zeros_like(X)
-    
-    for i in range(len(tickers)): Z += confidences[i] * np.exp(-((X - pca1[i])**2 + (Y - pca2[i])**2) / (2 * 1.0**2))
-    if Z.max() > 0: Z = np.clip(Z / Z.max(), 0.1, 0.95)
+        X, Y = np.meshgrid(
+            np.linspace(pca1.min() - 1.5, pca1.max() + 1.5, grid_size),
+            np.linspace(pca2.min() - 1.5, pca2.max() + 1.5, grid_size)
+        )
+        Z = np.zeros_like(X)
 
-    # Returns the 'a': actions dict mapping so the UI can color code the clusters
-    return X, Y, Z, {'tickers': tickers, 'x': pca1, 'y': pca2, 'z': confidences, 'a': actions}, f"🟢 PCA ALIGNED (Var Explained: {sum(pca.explained_variance_ratio_) * 100:.1f}%)"
+        for i in range(len(tickers)):
+            Z += confidences[i] * np.exp(-((X - pca1[i]) ** 2 + (Y - pca2[i]) ** 2) / (2 * 1.0 ** 2))
+        if Z.max() > 0:
+            Z = np.clip(Z / Z.max(), 0.1, 0.95)
+
+        var_exp = float(np.nansum(pca.explained_variance_ratio_)) * 100.0
+        return (
+            X,
+            Y,
+            Z,
+            {'tickers': tickers, 'x': pca1, 'y': pca2, 'z': confidences, 'a': actions},
+            f"🟢 PCA ALIGNED (Var Explained: {var_exp:.1f}%)"
+        )
+    except Exception as e:
+        return None, None, None, None, f"🔴 PCA FALLBACK ({type(e).__name__})"
 
 @st.cache_data(ttl=600)
 def generate_phase_portrait(phys_df, grid_size=20):
@@ -4534,6 +4633,8 @@ with tab5:
                 annotations=[dict(showarrow=False, text=f"EMPIRICAL LANDSCAPE: {emp_status.split('(')[0].strip()}", xref="paper", yref="paper", x=0.02, y=0.95, xanchor="left", yanchor="top", font=dict(size=14, color="#e91e63", weight="bold"), bgcolor="#1e1e1e")]
             )
             st.plotly_chart(fig_emp, width='stretch')
+    else:
+        st.info(f"Empirical Loss Landscape awaiting aligned inference tensors ({emp_status}).")
 
     st.divider()
 
