@@ -71,11 +71,11 @@ GA_STATIC_DEFAULTS = {
     "RATCHET_TIER2_MFE_R": 1.10,
     "RATCHET_TIER3_TRAIL_OFFSET_R": 0.30,
     "STAGNATION_DAYS": 7,
-    "DEGRADED_HIGH_VOL_CONF_GATE": 0.55,
+    "DEGRADED_HIGH_VOL_CONF_GATE": 0.52,
     "OPPOSITE_SIGNAL_EXIT_CONF": 0.55,
     "KELLY_MULT_MAX": 1.35,
-    "LONG_CONF_GATE": 0.45,
-    "BEAR_LONG_CONF_GATE": 0.45,
+    "LONG_CONF_GATE": 0.43,
+    "BEAR_LONG_CONF_GATE": 0.46,
     "LONG_CAPITAL_WEIGHT": 1.00,
     "CFC_TRAIL_GAIN": 0.00,
     "CFC_TAU_SCALE": 1.00,
@@ -685,46 +685,49 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
         for t, group in df_ex.groupby('Ticker'):
             sorted_group = group.sort_values('Exit_Time') if 'Exit_Time' in group.columns else group
             recent_group = sorted_group.tail(15)
-            
+
             total_trades = len(sorted_group)
             recent_trades = len(recent_group)
             wins = len(recent_group[recent_group['Result'] == 'Win'])
             wr = (wins / recent_trades) * 100.0 if recent_trades > 0 else 0.0
-            
+
             mean_pnl = recent_group['PnL (%)'].mean()
-            std_pnl = recent_group['PnL (%)'].std(ddof=1) if recent_trades > 1 else 0.0
-            if pd.notna(std_pnl) and std_pnl > 1e-9:
-                ir = float((mean_pnl / std_pnl) * ((252.0 / 5.0) ** 0.5))
+            if recent_trades >= 2:
+                std_pnl = recent_group['PnL (%)'].std(ddof=1)
+                raw_ir = float((mean_pnl / std_pnl) * ((252.0 / 5.0) ** 0.5)) if (pd.notna(std_pnl) and std_pnl > 1e-9) else (10.0 if mean_pnl > 0 else (-10.0 if mean_pnl < 0 else 0.0))
+                ir = float(np.clip(raw_ir, -10.0, 10.0))
             else:
-                ir = 10.0 if mean_pnl > 0 else (-10.0 if mean_pnl < 0 else 0.0)
-            
+                ir = 0.0
+
             live_metrics[t] = {
                 'Live WR': wr,
                 'Live IR': ir,
-                'Trades': recent_trades,       # Drives warmup (<5) & decay gates
-                'Total Trades': total_trades   # Drives display visibility
+                'Trades': recent_trades,
+                'Total Trades': total_trades
             }
 
     signals = {}
-    watchlist = [] 
-    neural_conviction = {} 
-    model_health = {} 
+    watchlist = []
+    neural_conviction = {}
+    model_health = {}
     last_run_timestamp = None
     last_run_str = "Unknown"
-    neo4j_status = "Unknown" 
+    neo4j_status = "Unknown"
 
     json_signals = bot_state.get("tickers", bot_state.get("signals", {}))
     action_map = {0: "HOLD", 1: "LONG", 2: "SHORT", 3: "CLOSE"}
 
     def _find_threshold(d):
-        if not isinstance(d, dict): return None
+        if not isinstance(d, dict):
+            return None
         for k, v in d.items():
             k_lower = k.lower()
             if isinstance(v, (int, float)) and any(x in k_lower for x in ['threshold', 'limit', 'mmd_max', 'drift_max']):
                 return float(v)
             if isinstance(v, dict):
                 res = _find_threshold(v)
-                if res is not None: return res
+                if res is not None:
+                    return res
         return None
 
     for ticker, data in json_signals.items():
@@ -735,31 +738,45 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
 
             raw_action = data.get("action", 0)
             if isinstance(raw_action, str):
-                try: raw_action = int(raw_action)
-                except ValueError: raw_action = 0
+                try:
+                    raw_action = int(raw_action)
+                except ValueError:
+                    raw_action = 0
 
             raw_conf = data.get("confidence_score", data.get("confidence", 0.0))
-            conf_val = raw_conf * 100.0
+            conf_val = float(raw_conf or 0.0) * 100.0
+            readiness_raw = str(
+                data.get("readiness_status")
+                or meta_blk.get("readiness_status")
+                or "UNKNOWN"
+            ).strip().upper()
             is_probation = bool(
                 data.get("probation_high_conviction")
                 or meta_blk.get("probation_high_conviction", False)
+                or readiness_raw.startswith("PROBATION")
             )
-            applied_conf_floor = float(
+            raw_floor_val = (
                 data.get("applied_confidence_threshold")
                 or meta_blk.get("applied_confidence_threshold")
-                or 0.45
+                or (0.48 if is_probation else 0.43)
             )
+            raw_floor_f = float(raw_floor_val)
             if is_probation:
-                applied_conf_floor = max(applied_conf_floor, 0.58)
+                p_min = 0.42 if abs(raw_floor_f - 0.42) < 1e-4 else 0.43
+                applied_conf_floor = float(np.clip(raw_floor_f, p_min, 0.50))
+            else:
+                applied_conf_floor = float(np.clip(raw_floor_f, 0.43, 0.45))
+
             sig_text = data.get("signal", "HOLD (Unknown)")
             mapped_action = action_map.get(raw_action, "HOLD")
-            current_atr = data.get("atr_norm", 0.03)
+            current_atr = abs(float(data.get("atr_norm", 0.03) or 0.03))
 
             neural_conviction[ticker] = {
-                "Confidence": conf_val, 
+                "Confidence": conf_val,
                 "Action": mapped_action,
                 "ATR": current_atr,
                 "ConfFloor": applied_conf_floor * 100.0,
+                "IsProbation": is_probation,
             }
 
             if "Hold" in sig_text or "Suppressed" in sig_text:
@@ -770,16 +787,20 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                 signals[ticker] = "✅ " + sig_text
 
             if conf_val >= (applied_conf_floor * 100.0) and mapped_action != "HOLD":
-                tag = "🔥 Screaming Setup" if conf_val > 80.0 else "⚡ High Conviction"
-                watchlist.append({"Ticker": ticker, "Conf": f"{conf_val:.1f}%", "Floor": f"{applied_conf_floor*100:.0f}%", "Status": tag})
+                tag = "🔥 Screaming Setup" if conf_val > 75.0 else "⚡ High Conviction"
+                watchlist.append({
+                    "Ticker": ticker,
+                    "Action": mapped_action,
+                    "Conf": f"{conf_val:.1f}%",
+                    "Floor": f"{applied_conf_floor*100:.0f}%",
+                    "Status": tag
+                })
 
             if "base_ir" in data:
                 base_ir = float(data.get("base_ir", 0.0))
                 base_wr = float(data.get("base_wr", 0.0)) * 100.0
                 base_mdd = data.get("base_mdd_days", 0)
 
-                # Keep live_ir, live_wr, and live_trades on the EXACT same post-retrain window
-                # (prevents mixing post-retrain live_ir=0.00 with all-time df_ex trade counts)
                 payload_live_ir = data.get("live_ir", meta_blk.get("live_ir"))
                 payload_live_wr = data.get("live_wr", meta_blk.get("live_wr"))
                 payload_live_trades = data.get("live_trades", meta_blk.get("live_trades"))
@@ -787,41 +808,41 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
 
                 if payload_live_trades is not None:
                     live_trades = int(payload_live_trades)
-                    live_ir = float(payload_live_ir) if payload_live_ir is not None else 0.0
+                    raw_l_ir = float(payload_live_ir) if payload_live_ir is not None else 0.0
+                    live_ir = 0.0 if live_trades < 2 else float(np.clip(raw_l_ir, -10.0, 10.0))
                     live_wr = float(payload_live_wr) * 100.0 if payload_live_wr is not None else 0.0
                     total_trades = max(total_trades, live_trades)
                 else:
-                    live_ir = float(payload_live_ir) if payload_live_ir is not None else live_metrics.get(ticker, {}).get('Live IR', 0.0)
-                    live_wr = live_metrics.get(ticker, {}).get('Live WR', 0.0)
                     live_trades = live_metrics.get(ticker, {}).get('Trades', 0)
+                    raw_l_ir = float(payload_live_ir) if payload_live_ir is not None else live_metrics.get(ticker, {}).get('Live IR', 0.0)
+                    live_ir = 0.0 if live_trades < 2 else float(np.clip(raw_l_ir, -10.0, 10.0))
+                    live_wr = live_metrics.get(ticker, {}).get('Live WR', 0.0)
 
                 mdd_val = data.get("mdd_days", 0)
-                readiness_status = str(
-                    data.get("readiness_status")
-                    or meta_blk.get("readiness_status")
-                    or "UNKNOWN"
-                ).strip().upper()
+                readiness_status = "READY" if readiness_raw.startswith("PROBATION") else readiness_raw
                 payload_lifecycle = str(
                     data.get("lifecycle_phase")
                     or meta_blk.get("lifecycle_phase")
                     or ""
                 ).strip().upper()
 
-                # --- FRONTEND EMPIRICAL OVERRIDE ---
-                if live_trades >= 15 and live_ir >= 1.0 and readiness_status != "SUSPENDED_EARNINGS":
+                if live_trades >= 15 and live_ir >= 1.0 and readiness_status not in ("SUSPENDED_EARNINGS", "SUSPENDED_BASE_EDGE"):
                     readiness_status = "READY"
 
-                # --- Respect Backend Readiness, Probation, Abort Kill-Switch & Empirical Override ---
                 if readiness_status == "SUSPENDED_EARNINGS":
                     status_clean = "🟡 QUARANTINED (EARNINGS SHIELD)"
                     decay_val = 1.0
                     lifecycle_stage = "🛡️ HALTED (Corporate Action)"
+                elif readiness_status == "SUSPENDED_DRIFT":
+                    status_clean = "🟠 QUARANTINED (MMD Drift Ceiling)"
+                    decay_val = 0.0
+                    lifecycle_stage = "🛑 CASH-HOLD QUARANTINE"
                 elif readiness_status in ("FAILED_VALIDATION", "OFFLINE"):
                     status_clean = f"🔴 HALTED ({readiness_status})"
                     decay_val = 0.0
                     lifecycle_stage = "🔴 HALTED"
                 elif readiness_status == "SUSPENDED_BASE_EDGE" or (
-                    base_ir <= 0.0 and readiness_status not in ["READY", "SUSPENDED_EARNINGS", "ABORTED"]
+                    base_ir <= 0.0 and not is_probation and readiness_status not in ["READY", "SUSPENDED_EARNINGS", "ABORTED"]
                 ):
                     status_clean = "🔴 QUARANTINED (Negative Base Edge)"
                     decay_val = 0.0
@@ -854,7 +875,7 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                         else:
                             status_clean = "🔴 DEGRADED"
                     else:
-                        if 2 <= live_trades < 5 and (live_ir < -3.0 or (live_trades >= 3 and live_wr == 0.0 and live_ir < 0.0)):
+                        if 3 <= live_trades < 5 and (live_ir <= -2.0 or (live_wr == 0.0 and live_ir < 0.0)):
                             status_clean = "🔴 ABORTED (Critical Early Failure)"
                         else:
                             status_clean = "🟢 OPTIMAL (Warming Up)"
@@ -868,7 +889,6 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                     elif "ABORTED" in status_clean:
                         lifecycle_stage = "🔴 HALTED"
 
-                # --- ROBUST CI/CD & HIGH-BETA MMD THRESHOLD CALIBRATION (Phase 1: 0.45 Ceiling) ---
                 mmd_drift = float(data.get("drift_status", 0.0))
                 model_cfg = data.get("canonical_signal", {}).get("model_config", {})
                 tearsheet_cfg = data.get("tearsheet_metrics", {})
@@ -884,17 +904,13 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                 canary_eligible = bool(data.get("canary_promotion_eligible", meta_blk.get("canary_promotion_eligible", False)))
                 shadow_trades = int(data.get("shadow_trades", meta_blk.get("shadow_trades", 0)))
 
-                psr_score = data.get("psr_score", 
-                            model_cfg.get("psr_score", 
-                            tearsheet_cfg.get("psr_score", 0.0)))
+                psr_score = data.get("psr_score", model_cfg.get("psr_score", tearsheet_cfg.get("psr_score", 0.0)))
+                deployment = data.get(
+                    "deployment_status",
+                    data.get("lifecycle_stage", model_cfg.get("deployment_status", tearsheet_cfg.get("deployment_status", "PRODUCTION_DEPLOYED")))
+                )
 
-                deployment = data.get("deployment_status", 
-                             data.get("lifecycle_stage", 
-                             model_cfg.get("deployment_status", 
-                             tearsheet_cfg.get("deployment_status", "PRODUCTION_DEPLOYED"))))
-
-                # 2-State Canary Gate: Map failed base-edge models to QUARANTINED_CASH (no Shadow Fleet)
-                if readiness_status == "SUSPENDED_BASE_EDGE" or str(deployment).upper() == "QUARANTINED_CASH":
+                if readiness_status in ("SUSPENDED_BASE_EDGE", "SUSPENDED_DRIFT") or str(deployment).upper() == "QUARANTINED_CASH":
                     deployment = "QUARANTINED_CASH"
                     lifecycle_stage = "🛑 CASH-HOLD QUARANTINE"
 
@@ -922,16 +938,20 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
     ts_pattern = re.compile(r'(\d{4}-\d{2}-\d{2}\s\d{2}:\d{2}:\d{2})')
     for line in reversed(logs):
         if "Successfully connected to Neo4j" in line:
-            if neo4j_status == "Unknown": neo4j_status = "🟢 Connected"
+            if neo4j_status == "Unknown":
+                neo4j_status = "🟢 Connected"
         elif "Failed to connect to Neo4j" in line:
-            if neo4j_status == "Unknown": neo4j_status = "🔴 Disconnected"
+            if neo4j_status == "Unknown":
+                neo4j_status = "🔴 Disconnected"
 
         if last_run_str == "Unknown":
             match = ts_pattern.search(line)
             if match:
                 last_run_str = match.group(1)
-                try: last_run_timestamp = datetime.strptime(last_run_str, '%Y-%m-%d %H:%M:%S')
-                except: pass
+                try:
+                    last_run_timestamp = datetime.strptime(last_run_str, '%Y-%m-%d %H:%M:%S')
+                except Exception:
+                    pass
 
     if last_run_str == "Unknown" and len(logs) > 0:
         last_run_str = "Sheet Stream Live"
@@ -941,10 +961,11 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
         model_health = st.session_state['saved_model_health']
 
     for ticker, data in neural_conviction.items():
-        if data["Action"] == "": data["Action"] = "HOLD"
+        if data["Action"] == "":
+            data["Action"] = "HOLD"
 
     final_conviction = {k: v for k, v in neural_conviction.items() if v["Confidence"] > 0}
-    unique_watchlist = {v['Ticker']:v for v in watchlist}.values()
+    unique_watchlist = {v['Ticker']: v for v in watchlist}.values()
 
     return last_run_str, last_run_timestamp, signals, list(unique_watchlist), final_conviction, model_health, neo4j_status
 
@@ -1244,7 +1265,7 @@ def create_scorecard_df(metrics_all, hit_rate_all, trades_all, metrics_90d, hit_
     def eval_verdict(metric_name, val):
         if val is None: return "TBD"
         if "Deflated Sharpe" in metric_name or "Probabilistic Sharpe" in metric_name:
-            return "🏆 Elite" if val >= 0.75 else ("✅ Target" if val >= 0.65 else "⚠️ Weak")
+          return "🏆 Elite" if val >= 0.75 else ("✅ Target" if val >= 0.62 else "⚠️ Weak")
         elif "Multivariate Drift" in metric_name:
             return "🛡️ Safe" if val <= dynamic_fleet_limit else ("⚠️ Monitor" if val <= dynamic_fleet_limit * 1.5 else "🚨 Drift")
         elif "Total Cumulative Return" in metric_name:
@@ -1353,7 +1374,7 @@ def create_scorecard_df(metrics_all, hit_rate_all, trades_all, metrics_90d, hit_
 
     data = [
         # === INSTITUTIONAL ALLOCATOR METRICS ===
-        {"METRIC": "Canary PSR (Probabilistic Sharpe)", "TARGET": "> 65.0% (Walk-Forward Canary Gate Hurdle)", "LIFETIME": psr_display, "VERDICT_ALL": eval_verdict("Probabilistic Sharpe", avg_psr), "90D": "N/A", "VERDICT_90D": "N/A", "28D": "N/A", "VERDICT_28D": "N/A"},
+        {"METRIC": "Canary PSR (Probabilistic Sharpe)", "TARGET": "> 62.0% (Walk-Forward Canary Gate Hurdle)", "LIFETIME": psr_display, "VERDICT_ALL": eval_verdict("Probabilistic Sharpe", avg_psr), "90D": "N/A", "VERDICT_90D": "N/A", "28D": "N/A", "VERDICT_28D": "N/A"},
         {"METRIC": "Multivariate Drift (MMD)", "TARGET": f"< {dynamic_fleet_limit:.4f} (Dynamically Calibrated).", "LIFETIME": mmd_display, "VERDICT_ALL": eval_verdict("Multivariate Drift", avg_mmd), "90D": "N/A", "VERDICT_90D": "N/A", "28D": "N/A", "VERDICT_28D": "N/A"},
         {"METRIC": "Market Beta (β) to S&P 500", "TARGET": "-0.10 < β < 0.10. Pure, uncorrelated alpha.", "LIFETIME": f"{beta_all:.2f}", "VERDICT_ALL": eval_verdict("Market Beta", beta_all), "90D": f"{beta_90:.2f}", "VERDICT_90D": eval_verdict("Market Beta", beta_90), "28D": f"{beta_28:.2f}", "VERDICT_28D": eval_verdict("Market Beta", beta_28)},
         {"METRIC": "Minimum Track Record Length", "TARGET": "> 12m Emerging / > 24m Institutional (+72m CPCV)", "LIFETIME": f"{trl_all:.1f}m Live (+72m Sim)", "VERDICT_ALL": eval_verdict("Track Record", trl_all), "90D": "90D Verified", "VERDICT_90D": "✅ Active", "28D": "28D Verified", "VERDICT_28D": "✅ Active"},
@@ -2828,7 +2849,7 @@ if account:
     equity_positions = [p for p in positions if p.get('symbol') not in TIER2_SLEEVE_TICKERS] if positions else []
     sleeve_positions = [p for p in positions if p.get('symbol') in TIER2_SLEEVE_TICKERS] if positions else []
 
-    # --- EXACT PARITY WITH compute_open_portfolio_heat_pct() IN ALPACA_Trading_Bot_REAL_V11.py ---
+    # --- EXACT PARITY WITH V11.1 compute_open_portfolio_heat_pct() IN ALPACA_Trading_Bot_REAL_V11.py ---
     total_var = 0.0
     saved_t_states_top = trading_state.get("trade_states", trading_state) if isinstance(trading_state, dict) else {}
     if equity_positions:
@@ -2838,13 +2859,16 @@ if account:
             locked_sl = t_st.get("locked_sl_pnl_pct")
             ratchet_tag = str(t_st.get("max_ratchet_tag", "BASE"))
 
-            # Positions past breakeven (runner or positive locked stop) carry 0% open stop risk
             if t_st.get("runner_active", False) or ratchet_tag != "BASE" or (locked_sl is not None and float(locked_sl) >= 0.0):
                 continue
 
             mv = abs(float(p['market_value']))
-            entry_atr = float(t_st.get("entry_atr", json_signals.get(sym, {}).get("atr_norm", 0.03) if isinstance(json_signals.get(sym), dict) else 0.03))
-            base_sl_pct = float(np.clip(entry_atr * 1.50, 0.025, 0.100))
+            curr_p = float(p.get('current_price', 0.0) or 0.0)
+            entry_atr = abs(float(t_st.get("entry_atr", json_signals.get(sym, {}).get("atr_norm", 0.03) if isinstance(json_signals.get(sym), dict) else 0.03)))
+            if entry_atr > 1.0 and curr_p > 0:
+                entry_atr = entry_atr / curr_p
+            entry_atr = float(np.clip(entry_atr, 0.01, 0.14))
+            base_sl_pct = float(np.clip(entry_atr * 1.50, 0.025, 0.180))
             sizing_stop = max(base_sl_pct, float(t_st.get("sizing_stop_pct", base_sl_pct)))
             eff_stop_risk_pct = abs(float(locked_sl)) if (locked_sl is not None and float(locked_sl) < 0.0) else sizing_stop
             total_var += mv * eff_stop_risk_pct
@@ -3191,14 +3215,15 @@ with tab1:
     sleeve_note = f"{cash_pct:.1f}% Idle" + (f" (${sleeve_capital:,.0f} in Sleeve)" if sleeve_capital > 0 else (" | Sweep USFR/SGOV" if sweep_rec else ""))
     sc2.metric("💵 Dry Powder + Sleeve", f"${(cash_capital + sleeve_capital):,.2f}", sleeve_note, delta_color="off")
 
-    if abs(net_exposure_pct) > 15.0:
-        sc3.metric("⚖️ Net Exposure (Ex-Sleeve)", f"{net_exposure_pct:+.1f}%", "Action Masking Active", delta_color="inverse")
+    if abs(net_exposure_pct) > 55.0:
+        sc3.metric("⚖️ Net Exposure (Ex-Sleeve)", f"{net_exposure_pct:+.1f}%", "Action Masking Active (>55%)", delta_color="inverse")
     else:
-        sc3.metric("⚖️ Net Exposure (Ex-Sleeve)", f"{net_exposure_pct:+.1f}%", "Balanced", delta_color="normal")
+        sc3.metric("⚖️ Net Exposure (Ex-Sleeve)", f"{net_exposure_pct:+.1f}%", "Balanced (<55% Cap)", delta_color="normal")
 
     asset_index_map = load_global_config().get("asset_index_map", {})
     monitored_tickers = list(asset_index_map.keys()) if asset_index_map else []
-    sc4.metric("🤖 Active Agents", f"{len(equity_positions)} / {len(monitored_tickers) if monitored_tickers else '?'}")
+    slot_cap = int(fleet_tel.get("active_slot_target", 9))
+    sc4.metric("🤖 Active Slots", f"{len(equity_positions)} / {slot_cap}", f"{len(monitored_tickers)} Monitored", delta_color="off")
 
     if conviction_data:
         long_count = sum(1 for d in conviction_data.values() if d.get("Action") == "LONG")
@@ -3220,16 +3245,25 @@ with tab1:
 
         fig_conf = px.bar(df_conv, x='Ticker', y='Confidence', color='Confidence', color_continuous_scale=['#4a1c1c', '#ffb000', '#00ff41'], range_y=[0, 100], text='Chart_Text')
         fig_conf.update_traces(textposition='inside', textfont_size=14, textfont_color='white')
-        fig_conf.update_layout(height=150, margin=dict(l=0, r=0, t=10, b=10), xaxis_title=None, yaxis_title="Confidence %", plot_bgcolor='rgba(0,0,0,0)', paper_bgcolor='rgba(0,0,0,0)', font={'color': '#cccccc'}, yaxis=dict(showgrid=True, gridcolor='#333'), xaxis=dict(showgrid=False, categoryorder='total descending'))
-        
-        active_conf_floor = max((d.get("ConfFloor", 45.0) for d in conviction_data.values()), default=45.0)
+        fig_conf.update_layout(height=165, margin=dict(l=0, r=0, t=10, b=10), xaxis_title=None, yaxis_title="Confidence %", plot_bgcolor='rgba(0,0,0,0)', paper_bgcolor='rgba(0,0,0,0)', font={'color': '#cccccc'}, yaxis=dict(showgrid=True, gridcolor='#333'), xaxis=dict(showgrid=False, categoryorder='total descending'))
+
+        base_ready_floor = float(fleet_tel.get("applied_confidence_floor", 0.43)) * 100.0
         fig_conf.add_hline(
-            y=active_conf_floor,
+            y=base_ready_floor,
             line_dash="dash",
-            line_color="#ff9800" if active_conf_floor > 45.0 else "#cccccc",
-            annotation_text=f"Active Floor: {active_conf_floor:.0f}%",
+            line_color="#00ff41",
+            annotation_text=f"READY Floor: {base_ready_floor:.0f}%",
             annotation_position="top right"
         )
+        prob_floors = [d.get("ConfFloor", 50.0) for d in conviction_data.values() if d.get("IsProbation")]
+        if prob_floors and max(prob_floors) > base_ready_floor:
+            fig_conf.add_hline(
+                y=max(prob_floors),
+                line_dash="dot",
+                line_color="#ffb000",
+                annotation_text=f"Probation Cap: {max(prob_floors):.0f}%",
+                annotation_position="bottom right"
+            )
         st.plotly_chart(fig_conf, width='stretch')
     else: st.info("Waiting for first model run to populate conviction data...")
 
@@ -3338,11 +3372,13 @@ with tab1:
                 qty = abs(float(p['qty']))
 
                 t_state = saved_t_states.get(sym, {}) if isinstance(saved_t_states, dict) else {}
-                current_atr = float(t_state.get("entry_atr", conviction_data.get(sym, {}).get("ATR", 0.03) if conviction_data else 0.03))
-                current_atr = float(np.clip(current_atr, 0.01, 0.12))
+                current_atr = abs(float(t_state.get("entry_atr", conviction_data.get(sym, {}).get("ATR", 0.03) if conviction_data else 0.03)))
+                if current_atr > 1.0 and current > 0:
+                    current_atr = current_atr / current
+                current_atr = float(np.clip(current_atr, 0.01, 0.14))
 
-                base_sl = float(np.clip(current_atr * 1.50, 0.025, 0.100))
-                active_tp = float(np.clip(current_atr * (3.00 if side == 'long' else 2.25), 0.045, 0.180 if side == 'long' else 0.150))
+                base_sl = float(np.clip(current_atr * 1.50, 0.025, 0.180))
+                active_tp = float(np.clip(current_atr * (3.00 if side == 'long' else 2.25), 0.045, 0.320 if side == 'long' else 0.250))
 
                 locked_sl_pct = t_state.get("locked_sl_pnl_pct")
                 eff_sl_pnl_pct = float(locked_sl_pct) if locked_sl_pct is not None else -base_sl
@@ -3854,10 +3890,10 @@ with tab3:
             else:
                 mmd_narrative = f"🧬 <strong>Feature Stability (MMD {avg_mmd:.4f} &le; {dynamic_mmd_ceiling:.2f} High-Beta Limit):</strong> Cross-asset manifold distribution remains well-conditioned within volatility bounds."
 
-            if avg_psr >= 0.65:
-                psr_narrative = f"⚔️ <strong>Canary Gate (PSR {avg_psr:.1%}):</strong> Cleared the 65.0% institutional promotion hurdle, authorizing production routing."
+            if avg_psr >= 0.62:
+                psr_narrative = f"⚔️ <strong>Canary Gate (PSR {avg_psr:.1%}):</strong> Cleared the 62.0% institutional promotion hurdle, authorizing production routing."
             else:
-                psr_narrative = f"🛡️ <strong>Canary Gate (PSR {avg_psr:.1%}):</strong> Below 65.0% promotion threshold; surviving incumbents preserved or capital held in cash."
+                psr_narrative = f"🛡️ <strong>Canary Gate (PSR {avg_psr:.1%}):</strong> Below 62.0% promotion threshold; surviving incumbents preserved or capital held in cash."
 
             # --- DYNAMIC SECTION 1-3 INTERPRETATIONS ---
             if abs(beta_28d_val) <= 0.10 and abs(beta_all_val) <= 0.10:
@@ -4007,7 +4043,7 @@ with tab3:
                     <ul style="margin: 6px 0 0 0; padding-left: 20px; color: #cccccc; font-size: 13px; line-height: 1.6;">
                         <li><strong>Market Beta (&beta; = {beta_28d_val:+.2f} 28D | {beta_all_val:+.2f} Lifetime):</strong> {beta_text}</li>
                         <li><strong>Information Ratio ({ir_all_val:.2f} Lifetime | {ir_28d_val:.2f} 28D):</strong> {ir_text}</li>
-                        <li><strong>Canary PSR ({avg_psr:.1%}):</strong> {"Exceeds" if avg_psr >= 0.65 else "Below"} the institutional promotion hurdle (65.0%) against non-normal skew and fat tails.</li>
+                        <li><strong>Canary PSR ({avg_psr:.1%}):</strong> {"Exceeds" if avg_psr >= 0.62 else "Below"} the institutional promotion hurdle (62.0%) against non-normal skew and fat tails.</li>
                     </ul>
                 </div>
                 <div style="margin-bottom: 12px;">
@@ -4260,7 +4296,7 @@ with tab3:
                     )
                     
                     # Target Thresholds
-                    fig_canary.add_hline(y=65.0, line_dash="dot", line_color="#00ff41", annotation_text="Gate (65%)", secondary_y=False)
+                    fig_canary.add_hline(y=62.0, line_dash="dot", line_color="#00ff41", annotation_text="Gate (62%)", secondary_y=False)
                     fig_canary.add_hline(y=0.35, line_dash="dot", line_color="#c586c0", annotation_text="High-Beta Drift Limit (0.35)", secondary_y=True)
                     
                     fig_canary.update_layout(
