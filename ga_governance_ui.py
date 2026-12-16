@@ -1,25 +1,30 @@
-import os
+import html
 import json
+import os
 import time
 from datetime import datetime
-import pytz
+from typing import Any, Dict, Optional, Tuple
+
+import gspread
 import numpy as np
 import pandas as pd
-import streamlit as st
 import plotly.graph_objects as go
-import gspread
+import pytz
+import streamlit as st
 
-# --- Canonical Search Bounds & Static Defaults (Synced with ga_risk_evolver.py) ---
+REDIS_GA_GATES_KEY = "aqi:control:ga_gates"
+
+# --- Canonical Search Bounds & Static Defaults (Synced 1:1 with ga_risk_evolver.py & Mission_Control.py) ---
 GA_GENE_BOUNDS = {
     "RATCHET_TIER1_MFE_R":          (0.45,  0.90),
     "CORE_RUNNER_TRIGGER_R":        (0.95,  1.50),
     "RATCHET_TIER3_TRAIL_OFFSET_R": (0.20,  0.55),
     "STAGNATION_DAYS":              (4,     10),
-    "DEGRADED_HIGH_VOL_CONF_GATE":  (0.48,  0.68),
+    "DEGRADED_HIGH_VOL_CONF_GATE":  (0.50,  0.62),
     "OPPOSITE_SIGNAL_EXIT_CONF":    (0.45,  0.70),
     "KELLY_MULT_MAX":               (1.10,  1.35),
-    "LONG_CONF_GATE":               (0.45,  0.62),
-    "BEAR_LONG_CONF_GATE":          (0.45,  0.80),
+    "LONG_CONF_GATE":               (0.43,  0.62),
+    "BEAR_LONG_CONF_GATE":          (0.43,  0.80),
     "LONG_CAPITAL_WEIGHT":          (0.55,  1.00),
     "CFC_TRAIL_GAIN":               (0.00,  0.25),
     "CFC_TAU_SCALE":                (0.25,  2.50),
@@ -33,11 +38,11 @@ GA_STATIC_DEFAULTS = {
     "RATCHET_TIER2_MFE_R": 1.10,
     "RATCHET_TIER3_TRAIL_OFFSET_R": 0.30,
     "STAGNATION_DAYS": 7,
-    "DEGRADED_HIGH_VOL_CONF_GATE": 0.55,
+    "DEGRADED_HIGH_VOL_CONF_GATE": 0.52,
     "OPPOSITE_SIGNAL_EXIT_CONF": 0.55,
     "KELLY_MULT_MAX": 1.35,
-    "LONG_CONF_GATE": 0.45,
-    "BEAR_LONG_CONF_GATE": 0.45,
+    "LONG_CONF_GATE": 0.43,
+    "BEAR_LONG_CONF_GATE": 0.46,
     "LONG_CAPITAL_WEIGHT": 1.00,
     "CFC_TRAIL_GAIN": 0.00,
     "CFC_TAU_SCALE": 1.00,
@@ -47,15 +52,104 @@ GA_STATIC_DEFAULTS = {
 
 
 # ==============================================================================
-# 1. GOOGLE SHEETS CLOUD BRIDGE & AUDIT TRAIL I/O
+# 1. GOOGLE SHEETS CLOUD BRIDGE, REDIS CONTROL PLANE & AUDIT TRAIL I/O
 # ==============================================================================
+def _get_gspread_client() -> gspread.Client:
+    """Authenticates via st.secrets first, falling back to local config/google_creds.json or config dicts."""
+    try:
+        if "gcp_service_account" in st.secrets:
+            return gspread.service_account_from_dict(dict(st.secrets["gcp_service_account"]))
+    except Exception:
+        pass
+
+    root_dir = "/app" if os.path.exists("/app") else "/home/andrew/.ssh/Trading/Alpaca_V2"
+    candidate_paths = (
+        os.path.join(root_dir, "config", "google_creds.json"),
+        "/app/config/google_creds.json",
+        "config/google_creds.json",
+        os.path.join(root_dir, "config", "config.json"),
+        os.path.join(root_dir, "config", "config_Alpaca_REAL_V2.json"),
+    )
+    for path in dict.fromkeys(candidate_paths):
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                continue
+            if "client_email" in data and "private_key" in data:
+                return gspread.service_account_from_dict(data)
+            for key in ("gcp_service_account", "service_account", "google_sheets"):
+                nested = data.get(key)
+                if isinstance(nested, dict) and "client_email" in nested and "private_key" in nested:
+                    return gspread.service_account_from_dict(nested)
+        except Exception:
+            continue
+
+    raise RuntimeError("No Google credentials found in st.secrets['gcp_service_account'] or config/google_creds.json.")
+
+
+def _sync_active_gates_local_and_redis(
+    promoted_payload: Optional[Dict[str, Any]],
+    active_path: Optional[str] = None,
+) -> None:
+    """Non-fatally mirrors promoted/rolled-back GA gates to Redis and local disk when running on VPS."""
+    try:
+        import redis
+
+        r_host = os.environ.get("REDIS_HOST", "aqi-redis")
+        r_client = redis.Redis(host=r_host, port=6379, db=0, decode_responses=True, socket_connect_timeout=1.5)
+        if promoted_payload:
+            r_client.set(REDIS_GA_GATES_KEY, json.dumps(promoted_payload))
+        else:
+            r_client.delete(REDIS_GA_GATES_KEY)
+    except Exception:
+        pass
+
+    if active_path:
+        try:
+            if promoted_payload:
+                os.makedirs(os.path.dirname(active_path), exist_ok=True)
+                tmp_p = f"{active_path}.{os.getpid()}.tmp"
+                with open(tmp_p, "w", encoding="utf-8") as f:
+                    json.dump(promoted_payload, f, indent=4)
+                os.replace(tmp_p, active_path)
+            elif os.path.exists(active_path):
+                os.remove(active_path)
+        except Exception:
+            pass
+
+
+def _load_latest_skip_record(candidate_path: str) -> Optional[Dict[str, Any]]:
+    """Loads the most recent ga_skip_*.json record if the V11.1 <80 episode incubation gate is active."""
+    search_dirs = []
+    if candidate_path:
+        search_dirs.append(os.path.join(os.path.dirname(candidate_path), "ga_history"))
+    search_dirs.append("/tmp/ga_history")
+
+    skip_files = []
+    for d in dict.fromkeys(search_dirs):
+        if os.path.isdir(d):
+            for fn in os.listdir(d):
+                if fn.startswith("ga_skip_") and fn.endswith(".json"):
+                    skip_files.append(os.path.join(d, fn))
+    if not skip_files:
+        return None
+    newest = max(skip_files, key=os.path.getmtime)
+    try:
+        with open(newest, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
 @st.cache_data(ttl=15)
 def load_ga_governance_bundle(candidate_path, active_path):
     """Loads Candidate (A1), Active Promoted (B1), Decision State (C1), Remote Run State (D1), and Audit Log."""
     candidate_data, active_data, decision_state, run_state, audit_df = None, None, None, None, pd.DataFrame()
     try:
-        credentials = st.secrets["gcp_service_account"]
-        gc = gspread.service_account_from_dict(credentials)
+        gc = _get_gspread_client()
         sh = gc.open("Angel_Bot_Logs")
         ws = sh.worksheet("GA_Governance")
         if ws.col_count < 4:
@@ -77,23 +171,23 @@ def load_ga_governance_bundle(candidate_path, active_path):
                 audit_df = pd.DataFrame(recs)
         except gspread.exceptions.WorksheetNotFound:
             pass
-        return candidate_data, active_data, decision_state, run_state, audit_df
     except Exception:
         pass
 
-    # Local disk fallback
-    if os.path.exists(candidate_path):
+    # Local disk fallback / supplement
+    if candidate_data is None and candidate_path and os.path.exists(candidate_path):
         try:
-            with open(candidate_path, "r") as f:
+            with open(candidate_path, "r", encoding="utf-8") as f:
                 candidate_data = json.load(f)
         except Exception:
             pass
-    if os.path.exists(active_path):
+    if active_data is None and active_path and os.path.exists(active_path):
         try:
-            with open(active_path, "r") as f:
+            with open(active_path, "r", encoding="utf-8") as f:
                 active_data = json.load(f)
         except Exception:
             pass
+
     return candidate_data, active_data, decision_state, run_state, audit_df
 
 
@@ -102,7 +196,7 @@ def _append_audit_record(sh, record_dict):
     headers = [
         "Timestamp_UTC", "Candidate_ID", "Reviewer", "System_Verdict",
         "Human_Decision", "Override", "OOS_Fitness", "OOS_Sortino",
-        "OOS_MaxDD_Pct", "Rationale"
+        "OOS_MaxDD_Pct", "Rationale",
     ]
     try:
         ws_audit = sh.worksheet("GA_Audit_Log")
@@ -114,10 +208,21 @@ def _append_audit_record(sh, record_dict):
     ws_audit.append_row(row, value_input_option="RAW")
 
 
-def submit_governance_decision(candidate_payload, decision, reviewer, rationale, system_verdict):
-    """Executes PROMOTE, HOLD, DECLINE, or ROLLBACK and logs to GA_Audit_Log."""
+def submit_governance_decision(
+    candidate_payload,
+    decision,
+    reviewer,
+    rationale,
+    system_verdict,
+    active_path: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Executes PROMOTE, HOLD, DECLINE, or ROLLBACK, syncs control plane, and logs to GA_Audit_Log."""
     now_iso = datetime.now(pytz.utc).isoformat()
-    cand_id = candidate_payload.get("candidate_id", f"GA-{candidate_payload.get('generated_at_utc', '')[:10]}") if candidate_payload else "STATIC_ROLLBACK"
+    cand_id = (
+        candidate_payload.get("candidate_id", f"GA-{candidate_payload.get('generated_at_utc', '')[:10]}")
+        if candidate_payload
+        else "STATIC_ROLLBACK"
+    )
     oos = candidate_payload.get("oos_comparison", {}) if candidate_payload else {}
     e_st = oos.get("evolved_stats", {})
 
@@ -127,8 +232,7 @@ def submit_governance_decision(candidate_payload, decision, reviewer, rationale,
     )
 
     try:
-        credentials = st.secrets["gcp_service_account"]
-        gc = gspread.service_account_from_dict(credentials)
+        gc = _get_gspread_client()
         sh = gc.open("Angel_Bot_Logs")
         try:
             ws = sh.worksheet("GA_Governance")
@@ -155,11 +259,12 @@ def submit_governance_decision(candidate_payload, decision, reviewer, rationale,
             promoted_payload["promotion_rationale"] = rationale
             ws.update(range_name="B1", values=[[json.dumps(promoted_payload)]])
             ws.update(range_name="C1", values=[[json.dumps(decision_meta)]])
+            _sync_active_gates_local_and_redis(promoted_payload, active_path=active_path)
         elif decision == "ROLLBACK":
             ws.update(range_name="B1", values=[[""]])
             ws.update(range_name="C1", values=[[json.dumps(decision_meta)]])
+            _sync_active_gates_local_and_redis(None, active_path=active_path)
         else:
-            # DECLINED or HELD: leave B1 untouched, record decision in C1
             ws.update(range_name="C1", values=[[json.dumps(decision_meta)]])
 
         _append_audit_record(sh, {
@@ -179,18 +284,9 @@ def submit_governance_decision(candidate_payload, decision, reviewer, rationale,
     except Exception as e:
         return False, f"Governance write failed: {e}"
 
-def _get_gspread_client():
-    """Authenticates via st.secrets first, then falls back to local config/google_creds.json."""
-    if "gcp_service_account" in st.secrets:
-        return gspread.service_account_from_dict(dict(st.secrets["gcp_service_account"]))
-    for creds_path in ("/app/config/google_creds.json", "config/google_creds.json"):
-        if os.path.exists(creds_path):
-            return gspread.service_account(filename=creds_path)
-    raise RuntimeError("No Google credentials found in st.secrets['gcp_service_account'] or config/google_creds.json.")
-
 
 def trigger_remote_ga_evolution(reviewer, reset=False):
-    """Queues (or resets) an on-demand ga_risk_evolver.py execution on AndrewSSH via GA_Governance!D1."""
+    """Queues (or resets) an on-demand ga_risk_evolver.py execution via GA_Governance!D1."""
     now_iso = datetime.now(pytz.utc).isoformat()
     req_id = f"REQ-{datetime.now(pytz.utc).strftime('%Y%m%d-%H%M%S')}"
     cmd_payload = (
@@ -207,7 +303,7 @@ def trigger_remote_ga_evolution(reviewer, reset=False):
             "status": "REQUESTED",
             "requested_by": reviewer,
             "requested_at_utc": now_iso,
-            "message": "Queued from Mission Control — awaiting AndrewSSH watcher (<= 60s).",
+            "message": "Queued from Mission Control — awaiting scheduler watcher (<= 60s).",
         }
     )
     try:
@@ -220,7 +316,7 @@ def trigger_remote_ga_evolution(reviewer, reset=False):
         except gspread.exceptions.WorksheetNotFound:
             ws = sh.add_worksheet(title="GA_Governance", rows="5", cols="5")
 
-        ws.update_acell("D1", json.dumps(cmd_payload))
+        ws.update(range_name="D1", values=[[json.dumps(cmd_payload)]])
         load_ga_governance_bundle.clear()
         action_word = "Reset D1 to IDLE" if reset else f"Queued remote GA evolution ({req_id})"
         return True, f"{action_word} → `{sh.url}`"
@@ -385,8 +481,10 @@ def evaluate_criteria_and_explainability(ga_candidate, ga_active):
     hard_failed = hard_total - hard_passed
     adv_reviews = sum(1 for c in criteria if "REVIEW" in c["Status"] or "LOW EVID" in c["Status"])
 
-    # Prefer authoritative verdict from payload when present, else derive identically
-    if hard_failed > 0:
+    payload_verdict = str(ga_candidate.get("governance_verdict", "")).strip().upper()
+    if payload_verdict in ("PROMOTE", "HOLD FOR VALIDATION", "INSUFFICIENT EVIDENCE", "REJECT"):
+        verdict = payload_verdict
+    elif hard_failed > 0:
         verdict = "REJECT"
     elif not sample_pass or not boot_min_pass:
         verdict = "INSUFFICIENT EVIDENCE"
@@ -404,7 +502,10 @@ def evaluate_criteria_and_explainability(ga_candidate, ga_active):
 
     strengths = []
     if e_fit > bench_fit:
-        strengths.append(f"OOS fitness beat {bench_label} ({bench_fit:.3f} → {e_fit:.3f}, Sortino {float(e_st.get('sortino', 0)):.2f}, Calmar {float(e_st.get('calmar', 0)):.2f})")
+        strengths.append(
+            f"OOS fitness beat {bench_label} ({bench_fit:.3f} → {e_fit:.3f}, "
+            f"Sortino {float(e_st.get('sortino', 0)):.2f}, Calmar {float(e_st.get('calmar', 0)):.2f})"
+        )
     if has_v5_boot and prob_beats >= 0.60:
         strengths.append(f"paired bootstrap beats {bench_label} in {prob_beats:.0%} of resamples (MC DD95: {mc_dd_95:.2%})")
     if e_dd > bench_dd:
@@ -431,25 +532,23 @@ def evaluate_criteria_and_explainability(ga_candidate, ga_active):
 # 3. PLOTLY VISUALISATION BUILDERS
 # ==============================================================================
 def build_gene_bounds_dumbbell(cand_genes, active_genes):
-    """Plots each gene's position within its search bounds (Default vs Active vs Candidate)."""
+    """Plots each gene's position within its V11.1 search bounds (Default vs Active vs Candidate)."""
     fig = go.Figure()
     gene_names = list(GA_GENE_BOUNDS.keys())
 
     for g in gene_names:
         lo, hi = GA_GENE_BOUNDS[g]
         span = max(hi - lo, 1e-6)
-        norm = lambda v: ((float(v) - lo) / span) * 100.0
+        norm = lambda v, _lo=lo, _sp=span: float(np.clip(((float(v) - _lo) / _sp) * 100.0, 0.0, 100.0))
 
         b_v = GA_STATIC_DEFAULTS[g]
         a_v = active_genes.get(g, b_v) if active_genes else b_v
         c_v = cand_genes.get(g, a_v) if cand_genes else a_v
 
-        # Track bar (0% to 100% of search space)
         fig.add_trace(go.Scatter(
             x=[0, 100], y=[g, g], mode="lines",
             line=dict(color="#3a3a3a", width=6), showlegend=False, hoverinfo="skip"
         ))
-        # Shift connector from Active to Candidate
         fig.add_trace(go.Scatter(
             x=[norm(a_v), norm(c_v)], y=[g, g], mode="lines",
             line=dict(color="#00ff41", width=3), showlegend=False, hoverinfo="skip"
@@ -460,8 +559,9 @@ def build_gene_bounds_dumbbell(cand_genes, active_genes):
         for g in gene_names:
             lo, hi = GA_GENE_BOUNDS[g]
             v = vals_dict.get(g, GA_STATIC_DEFAULTS[g])
-            xs.append(((float(v) - lo) / max(hi - lo, 1e-6)) * 100.0)
-            texts.append(f"{g}<br>{label}: {v} (Range: {lo}–{hi})")
+            pct = float(np.clip(((float(v) - lo) / max(hi - lo, 1e-6)) * 100.0, 0.0, 100.0))
+            xs.append(pct)
+            texts.append(f"{g}<br>{label}: {v} (V11.1 Range: {lo}–{hi})")
         fig.add_trace(go.Scatter(
             x=xs, y=gene_names, mode="markers", name=label,
             marker=dict(color=color, size=size, symbol=symbol, line=dict(color="#111", width=1)),
@@ -477,7 +577,7 @@ def build_gene_bounds_dumbbell(cand_genes, active_genes):
     fig.add_vline(x=2, line_dash="dot", line_color="#ffb000", opacity=0.4)
     fig.add_vline(x=98, line_dash="dot", line_color="#ffb000", opacity=0.4)
     fig.update_layout(
-        title=dict(text="Gene Position Within Search Bounds (0% = Lower Wall, 100% = Upper Wall)", y=0.96),
+        title=dict(text="Gene Position Within V11.1 Search Bounds (0% = Lower Wall, 100% = Upper Wall)", y=0.96),
         xaxis=dict(title="Normalized Position in Search Space (%)", range=[-5, 105], gridcolor="#333"),
         yaxis=dict(autorange="reversed", gridcolor="#2a2a2a"),
         height=460, margin=dict(l=10, r=10, t=65, b=30),
@@ -486,6 +586,7 @@ def build_gene_bounds_dumbbell(cand_genes, active_genes):
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0)
     )
     return fig
+
 
 def build_oos_equity_chart(oos_curves, has_incumbent):
     fig = go.Figure()
@@ -529,7 +630,7 @@ def build_rolling_folds_chart(rolling_folds, has_incumbent):
 
     fig.add_hline(y=0, line_dash="dash", line_color="white")
     fig.update_layout(
-        title=dict(text="3-Fold Chronological Walk-Forward Fitness Dispersion", y=0.96),
+        title=dict(text="Chronological Walk-Forward Fitness Dispersion", y=0.96),
         barmode="group", height=310, margin=dict(l=10, r=10, t=65, b=30),
         yaxis=dict(title="Fold Fitness", gridcolor="#333"),
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
@@ -537,6 +638,7 @@ def build_rolling_folds_chart(rolling_folds, has_incumbent):
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0)
     )
     return fig
+
 
 def build_sensitivity_chart(sensitivity_dict):
     genes = list(sensitivity_dict.keys())
@@ -609,8 +711,8 @@ def render_ga_governance_panel(candidate_path, active_path):
     # --------------------------------------------------------------------------
     # 0. ON-DEMAND REMOTE GA EVOLVER TRIGGER (VIA GA_Governance!D1)
     # --------------------------------------------------------------------------
-    run_status = (run_state or {}).get("status", "IDLE")
-    is_busy = run_status in ["REQUESTED", "RUNNING"]
+    run_status = str((run_state or {}).get("status", "IDLE")).upper()
+    is_busy = run_status in ("REQUESTED", "RUNNING")
 
     r_col1, r_col2, r_col3 = st.columns([1.4, 0.8, 2.8])
     with r_col1:
@@ -632,11 +734,20 @@ def render_ga_governance_panel(candidate_path, active_path):
                 st.rerun()
     with r_col3:
         if run_state:
-            badge = "🟡" if run_status == "REQUESTED" else ("🔵" if run_status == "RUNNING" else ("🟢" if run_status == "COMPLETED" else "🔴"))
+            badge_map = {
+                "REQUESTED": "🟡",
+                "RUNNING": "🔵",
+                "COMPLETED": "🟢",
+                "SKIPPED_INCUBATION": "⏸️",
+                "IDLE": "⚪",
+                "TIMEOUT": "⏱️",
+                "FAILED": "🔴",
+            }
+            badge = badge_map.get(run_status, "🔴")
             ts_ref = run_state.get("completed_at_utc") or run_state.get("started_at_utc") or run_state.get("requested_at_utc", "")
-            st.caption(f"{badge} **Remote Evolver Status ({run_status}):** {run_state.get('message', '')} `{ts_ref[:19]}`")
+            st.caption(f"{badge} **Remote Evolver Status ({run_status}):** {run_state.get('message', '')} `{str(ts_ref)[:19]}`")
         else:
-            st.caption("Triggers `optimization/ga_risk_evolver.py` on `AndrewSSH` via `GA_Governance!D1` without opening VS Code.")
+            st.caption("Triggers `optimization/ga_risk_evolver.py` via `GA_Governance!D1` without opening VS Code.")
 
     if "ga_run_feedback" in st.session_state:
         fb_ok, fb_msg = st.session_state["ga_run_feedback"]
@@ -646,7 +757,18 @@ def render_ga_governance_panel(candidate_path, active_path):
             st.error(fb_msg)
 
     if not ga_candidate and not ga_active:
-        st.info("No GA candidate or active risk gate payload found in `GA_Governance!A1/B1`. Click **Run GA Evolver Now** above to generate one.")
+        skip_rec = _load_latest_skip_record(candidate_path)
+        if skip_rec:
+            ep_done = int(skip_rec.get("episodes_evaluated", 0))
+            ep_req = int(skip_rec.get("min_episodes_required", 80))
+            st.info(
+                f"⏸️ **V11.1 Incubation Gate Active ({ep_done} / {ep_req} active-universe episodes since "
+                f"`{skip_rec.get('start_floor', '2026-10-26')}`).** "
+                f"Bot is operating on static V11.1 defaults (`0.43` Base / `0.46` Bear / `0.52` Degraded) until "
+                f"{max(0, ep_req - ep_done)} more closed episodes accumulate."
+            )
+        else:
+            st.info("No GA candidate or active risk gate payload found in `GA_Governance!A1/B1`. Click **Run GA Evolver Now** above to generate one.")
         st.divider()
         return
 
@@ -672,12 +794,12 @@ def render_ga_governance_panel(candidate_path, active_path):
 
         st.markdown(f"""
         <div style="background:#181818; border:1px solid #333; border-left:5px solid {verdict_color}; border-radius:8px; padding:14px;">
-            <div style="font-size:11px; color:#888; font-family:monospace;">CANDIDATE ID: {cand_id}</div>
-            <div style="font-size:22px; font-weight:bold; color:{verdict_color}; margin:4px 0;">{verdict}</div>
+            <div style="font-size:11px; color:#888; font-family:monospace;">CANDIDATE ID: {html.escape(str(cand_id))}</div>
+            <div style="font-size:22px; font-weight:bold; color:{verdict_color}; margin:4px 0;">{html.escape(str(verdict))}</div>
             <div style="font-size:12px; color:#ccc; margin-bottom:8px;">
                 <strong>Production Sync:</strong> {sync_badge}<br>
-                <strong>Human Status:</strong> {prior_dec}<br>
-                <strong>Evidence Confidence:</strong> {eval_res['confidence']}<br>
+                <strong>Human Status:</strong> {html.escape(str(prior_dec))}<br>
+                <strong>Evidence Confidence:</strong> {html.escape(str(eval_res['confidence']))}<br>
                 <strong>Gates:</strong> {eval_res['hard_passed']}/{eval_res['hard_total']} Hard Passed &nbsp;|&nbsp; {eval_res['adv_reviews']} Advisory
             </div>
         </div>
@@ -694,11 +816,11 @@ def render_ga_governance_panel(candidate_path, active_path):
                 🧠 DETERMINISTIC DECISION EXPLAINABILITY (ZERO-LLM RULE ENGINE)
             </div>
             <div style="font-size:12.5px; color:#ddd; line-height:1.55;">
-                <strong>1. Why promote:</strong> {eval_res['why_promote']}<br>
-                <strong>2. What could go wrong:</strong> {eval_res['what_wrong']}<br>
+                <strong>1. Why promote:</strong> {html.escape(str(eval_res['why_promote']))}<br>
+                <strong>2. What could go wrong:</strong> {html.escape(str(eval_res['what_wrong']))}<br>
                 <strong>3. Evidence basis:</strong> <strong>{src_obj.get('episodes_evaluated', 0)}</strong> Neo4j episodes
                 (<strong>{src_obj.get('train_windows', 0)}</strong> Train / <strong>{purged_n}</strong> Purged / <strong>{src_obj.get('oos_windows', 0)}</strong> OOS |
-                Runners: <strong>{runners_n}</strong> | CfC: <strong>{cfc_status}</strong>).
+                Runners: <strong>{html.escape(str(runners_n))}</strong> | CfC: <strong>{cfc_status}</strong>).
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -715,24 +837,22 @@ def render_ga_governance_panel(candidate_path, active_path):
     g_tab1, g_tab2, g_tab3 = st.tabs([
         "📊 Candidate vs. Incumbent & Baseline",
         "🧪 Robustness & Generalisation",
-        "⚠️ Risk, Failure & Return Distribution"
+        "⚠️ Risk, Failure & Return Distribution",
     ])
 
     oos = (ga_candidate or ga_active).get("oos_comparison", {})
     b_st = oos.get("baseline_stats", {})
     e_st = oos.get("evolved_stats", {})
-    inc_st = oos.get("incumbent_stats", b_st)
     has_inc = bool((ga_candidate or {}).get("has_active_incumbent", False))
     oos_curves = (ga_candidate or {}).get("oos_curves", {})
 
     with g_tab1:
-        # Core OOS KPI Strip
         m1, m2, m3, m4, m5 = st.columns(5)
         m1.metric("OOS Fitness", f"{oos.get('evolved_fitness', 0.0):.3f}", f"{oos.get('evolved_fitness', 0.0) - oos.get('baseline_fitness', 0.0):+.3f} vs Base")
         m2.metric("OOS Sortino", f"{e_st.get('sortino', 0.0):.3f}", f"{e_st.get('sortino', 0.0) - b_st.get('sortino', 0.0):+.3f} vs Base")
-        m3.metric("OOS Max Drawdown", f"{e_st.get('max_dd', 0.0):.2%}", f"{(e_st.get('max_dd', 0.0) - b_st.get('max_dd', 0.0))*100:+.2f}% vs Base")
+        m3.metric("OOS Max Drawdown", f"{e_st.get('max_dd', 0.0):.2%}", f"{(e_st.get('max_dd', 0.0) - b_st.get('max_dd', 0.0)) * 100:+.2f}% vs Base")
         m4.metric("Profit Factor", f"{e_st.get('profit_factor', 0.0):.2f}", f"Win Rate: {e_st.get('win_rate', 0.0):.0%}", delta_color="off")
-        m5.metric("3-Fold Rolling Fit", f"{oos.get('evolved_rolling_fitness', 0.0):.3f}", f"{oos.get('evolved_rolling_fitness', 0.0) - oos.get('baseline_rolling_fitness', 0.0):+.3f} vs Base")
+        m5.metric("Rolling OOS Fit", f"{oos.get('evolved_rolling_fitness', 0.0):.3f}", f"{oos.get('evolved_rolling_fitness', 0.0) - oos.get('baseline_rolling_fitness', 0.0):+.3f} vs Base")
 
         c_cmp1, c_cmp2 = st.columns([1.2, 1.3])
         with c_cmp1:
@@ -743,19 +863,19 @@ def render_ga_governance_panel(candidate_path, active_path):
         with c_cmp2:
             st.plotly_chart(build_gene_bounds_dumbbell(cand_genes, active_genes), width="stretch")
 
-        # Parameter Table
         gene_rows = []
-        for k in GA_STATIC_DEFAULTS.keys():
-            s_v = GA_STATIC_DEFAULTS[k]
+        for k, s_v in GA_STATIC_DEFAULTS.items():
             a_v = active_genes.get(k, s_v) if ga_active else s_v
             c_v = cand_genes.get(k, None)
+            if c_v is None and k == "RATCHET_TIER2_MFE_R" and "CORE_RUNNER_TRIGGER_R" in cand_genes:
+                c_v = cand_genes["CORE_RUNNER_TRIGGER_R"]
             gene_rows.append({
                 "Risk Parameter": k,
-                "Static Default": s_v,
+                "Static Default (V11.1)": s_v,
                 "Active Live": a_v,
                 "Staged Candidate": c_v if c_v is not None else "—",
-                "Delta (Cand vs Live)": f"{c_v - a_v:+.3f}" if c_v is not None else "—",
-                "Delta (Cand vs Static)": f"{c_v - s_v:+.3f}" if c_v is not None else "—",
+                "Delta (Cand vs Live)": f"{float(c_v) - float(a_v):+.3f}" if c_v is not None else "—",
+                "Delta (Cand vs Static)": f"{float(c_v) - float(s_v):+.3f}" if c_v is not None else "—",
             })
         st.dataframe(pd.DataFrame(gene_rows), width="stretch", hide_index=True)
 
@@ -791,7 +911,6 @@ def render_ga_governance_panel(candidate_path, active_path):
                 st.plotly_chart(fig_conv, width="stretch")
 
     with g_tab3:
-        # Backward-compatible lookups for daily MTM keys vs legacy trade keys
         cvar_e = e_st.get("cvar_95_daily", e_st.get("cvar_95_trade", 0.0))
         cvar_b = b_st.get("cvar_95_daily", b_st.get("cvar_95_trade", 0.0))
         cvar_label = "Daily CVaR (95%)" if "cvar_95_daily" in e_st else "Trade CVaR (95%)"
@@ -858,7 +977,14 @@ def render_ga_governance_panel(candidate_path, active_path):
                 st.error("Mandatory rationale (min 8 characters) is required when overriding the governance recommendation.")
             else:
                 mapped = "PROMOTED" if action_choice == "PROMOTE" else ("HELD" if action_choice == "HOLD FOR REVIEW" else "DECLINED")
-                ok, msg = submit_governance_decision(ga_candidate, mapped, reviewer_name.strip() or "Reviewer", rationale_txt.strip(), verdict)
+                ok, msg = submit_governance_decision(
+                    ga_candidate,
+                    mapped,
+                    reviewer_name.strip() or "Reviewer",
+                    rationale_txt.strip(),
+                    verdict,
+                    active_path=active_path,
+                )
                 if ok:
                     st.success(msg)
                     time.sleep(0.8)
@@ -868,7 +994,14 @@ def render_ga_governance_panel(candidate_path, active_path):
 
     with b_col2:
         if st.button("⏪ Rollback to Static Defaults", disabled=(not ga_active), key="ga_rollback_btn", width="stretch"):
-            ok, msg = submit_governance_decision(ga_active, "ROLLBACK", reviewer_name.strip() or "Reviewer", rationale_txt.strip() or "Manual rollback to static defaults", verdict)
+            ok, msg = submit_governance_decision(
+                ga_active,
+                "ROLLBACK",
+                reviewer_name.strip() or "Reviewer",
+                rationale_txt.strip() or "Manual rollback to static V11.1 defaults",
+                verdict,
+                active_path=active_path,
+            )
             if ok:
                 st.warning(msg)
                 time.sleep(0.8)
@@ -878,7 +1011,7 @@ def render_ga_governance_panel(candidate_path, active_path):
 
     with b_col3:
         st.caption(
-            "Promotions write to `Angel_Bot_Logs → GA_Governance!B1` and hot-reload into "
+            "Promotions write to `Angel_Bot_Logs → GA_Governance!B1` (+ Redis `aqi:control:ga_gates`) and hot-reload into "
             "`ALPACA_Trading_Bot_REAL_V11.py` within 5 minutes. All decisions log to `GA_Audit_Log`."
         )
 
