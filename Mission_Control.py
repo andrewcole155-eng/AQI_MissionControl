@@ -120,17 +120,61 @@ st.markdown("""
 
 @st.cache_resource
 def init_alpaca():
-    """Connects to Alpaca using Streamlit Secrets."""
+    """Connects to Alpaca using Streamlit Secrets (Cloud) or config_Alpaca_REAL_V2.json (Docker/VPS)."""
     try:
-        api_key = st.secrets["alpaca"]["API_KEY"]
-        secret_key = st.secrets["alpaca"]["SECRET_KEY"]
-        base_url = st.secrets["alpaca"]["BASE_URL"]
-        api = tradeapi.REST(api_key, secret_key, base_url, api_version='v2')
-        return api
-    except Exception as e:
-        st.error(f"Alpaca Connection Error: {e}")
+        if "alpaca" in st.secrets:
+            api_key = st.secrets["alpaca"]["API_KEY"]
+            secret_key = st.secrets["alpaca"]["SECRET_KEY"]
+            base_url = st.secrets["alpaca"]["BASE_URL"]
+            return tradeapi.REST(api_key, secret_key, base_url, api_version='v2')
+    except Exception:
+        pass
+
+    for cand in (ALPACA_CONFIG_PATH, os.path.join(ROOT_DIR, 'config_Alpaca_REAL_V2.json')):
+        if os.path.exists(cand):
+            try:
+                with open(cand, 'r', encoding='utf-8') as f:
+                    cfg = json.load(f)
+                return tradeapi.REST(
+                    cfg["ALPACA_API_KEY"],
+                    cfg["ALPACA_SECRET_KEY"],
+                    cfg.get("ALPACA_BASE_URL", "https://api.alpaca.markets"),
+                    api_version='v2',
+                )
+            except Exception as e:
+                st.error(f"Alpaca Config Connection Error: {e}")
+                return None
+
+    st.error("Alpaca Connection Error: No valid st.secrets['alpaca'] or config_Alpaca_REAL_V2.json found.")
+    return None
+
+
+def _open_timescale_conn():
+    """Opens a short-lived TimescaleDB connection via st.secrets or Docker aqi-timescaledb env defaults."""
+    import psycopg2
+    ts_sec = {}
+    try:
+        if "timescaledb" in st.secrets:
+            ts_sec = dict(st.secrets["timescaledb"])
+    except Exception:
+        ts_sec = {}
+
+    db_host = ts_sec.get("HOST") or os.environ.get("TIMESCALE_HOST") or os.environ.get("DB_HOST") or (
+        "aqi-timescaledb" if os.path.exists("/app") else ""
+    )
+    if not db_host:
         return None
 
+    return psycopg2.connect(
+        host=db_host,
+        port=ts_sec.get("PORT", os.environ.get("DB_PORT", "5432")),
+        user=ts_sec.get("USER", os.environ.get("DB_USER", "aqi_admin")),
+        password=ts_sec.get("PASSWORD", os.environ.get("AQI_DB_PASSWORD", "aqi_secure_db_pass_2026")),
+        dbname=ts_sec.get("DB_NAME", os.environ.get("DB_NAME", "aqi_telemetry")),
+        connect_timeout=3,
+    )
+
+# ---> RESTORE THESE 5 CONSTANTS RIGHT HERE <---
 REDIS_OVERRIDES_KEY = "aqi:control:overrides"
 REDIS_GA_GATES_KEY = "aqi:control:ga_gates"
 REDIS_STREAM_NAME = "aqi_signals_live"
@@ -266,43 +310,61 @@ def check_pipeline_freshness(inference_state=None):
 
     return alerts
 
-# --- NEW: TIMESCALEDB FAST TELEMETRY ADAPTER ---
+# --- TIMESCALEDB FAST TELEMETRY ADAPTER ---
 @st.cache_data(ttl=30)
 def fetch_timescaledb_telemetry():
-    """Fetches execution reality from TimescaleDB, falling back to the Angel_Bot_Logs
-       Execution_Telemetry Google Sheet bridge before reverting to Alpaca."""
-    # 1. Primary: TimescaleDB Direct Query
-    if 'timescaledb' in st.secrets and st.secrets["timescaledb"].get("HOST"):
-        try:
-            import psycopg2
-            db_host = st.secrets["timescaledb"]["HOST"]
-            conn = psycopg2.connect(
-                host=db_host,
-                port=st.secrets["timescaledb"].get("PORT", "5432"),
-                user=st.secrets["timescaledb"].get("USER", "aqi_admin"),
-                password=st.secrets["timescaledb"].get("PASSWORD", "aqi_secure_db_pass_2026"),
-                dbname=st.secrets["timescaledb"].get("DB_NAME", "aqi_telemetry"),
-                connect_timeout=3
-            )
-            query = """
-            SELECT time as "Exit_Time", symbol as "Ticker", side as "Type", 
-                   intended_price as "Intended", actual_price as "Exit_Price", 
-                   pnl_pct * 100 as "PnL (%)", slippage_pct * 100 as "Slippage (%)", exit_reason 
-            FROM execution_telemetry 
-            WHERE state_tensor::text ILIKE '%PRODUCTION%' OR state_tensor IS NOT NULL
-            ORDER BY time ASC
-            """
-            df_ex = pd.read_sql(query, conn)
-            conn.close()
+    """Fetches V11.1 execution & R-multiple reality from TimescaleDB, falling back to Google Sheets."""
+    def _enrich_excursion_columns(df_in):
+        df_in['Result'] = df_in['PnL (%)'].apply(lambda x: 'Win' if x > 0 else 'Loss')
+        denom = (1.0 + (df_in['PnL (%)'] / 100.0)).replace(0.0, np.nan)
+        if 'Entry_Price' not in df_in.columns:
+            df_in['Entry_Price'] = (df_in['Exit_Price'] / denom).fillna(df_in['Exit_Price'])
 
-            if not df_ex.empty:
-                df_ex['Result'] = df_ex['PnL (%)'].apply(lambda x: 'Win' if x > 0 else 'Loss')
-                df_ex['Entry_Price'] = df_ex['Exit_Price'] / (1 + (df_ex['PnL (%)'] / 100.0))
-                df_ex['MAE (%)'] = np.minimum(df_ex['PnL (%)'], 0) - abs(df_ex['Slippage (%)'])
-                df_ex['MFE (%)'] = np.maximum(df_ex['PnL (%)'], 0) + abs(df_ex['Slippage (%)'])
-                return df_ex
-        except Exception:
-            pass
+        # Derive true % excursions from MFE_R / MAE_R when Realized_R is populated
+        approx_mae = np.minimum(df_in['PnL (%)'], 0.0) - df_in['Slippage (%)'].abs()
+        approx_mfe = np.maximum(df_in['PnL (%)'], 0.0) + df_in['Slippage (%)'].abs()
+        if all(c in df_in.columns for c in ('Realized_R', 'MFE_R', 'MAE_R')):
+            valid_r = df_in['Realized_R'].notna() & (df_in['Realized_R'].abs() > 0.05) & (df_in['PnL (%)'].abs() > 0.05)
+            one_r_pct = (df_in['PnL (%)'].abs() / df_in['Realized_R'].abs()).where(valid_r)
+            df_in['MFE (%)'] = np.where(valid_r, (df_in['MFE_R'].clip(lower=0.0) * one_r_pct), approx_mfe)
+            df_in['MAE (%)'] = np.where(valid_r, (-df_in['MAE_R'].abs() * one_r_pct), approx_mae)
+        else:
+            df_in['MAE (%)'] = approx_mae
+            df_in['MFE (%)'] = approx_mfe
+        return df_in
+
+    # 1. Primary: TimescaleDB Direct Query (Schema-resilient SELECT *)
+    try:
+        conn = _open_timescale_conn()
+        if conn is not None:
+            df_raw = pd.read_sql("SELECT * FROM execution_telemetry ORDER BY time ASC", conn)
+            conn.close()
+            if not df_raw.empty:
+                rename_map = {
+                    "time": "Exit_Time",
+                    "symbol": "Ticker",
+                    "side": "Type",
+                    "intended_price": "Intended",
+                    "actual_price": "Exit_Price",
+                    "realized_r": "Realized_R",
+                    "mfe_r": "MFE_R",
+                    "mae_r": "MAE_R",
+                    "giveback_r": "Giveback_R",
+                    "days_held": "Days_Held",
+                    "ratchet_tier": "Ratchet_Tier",
+                    "leg_type": "Leg_Type",
+                    "qty_closed": "Qty_Closed",
+                }
+                df_ex = df_raw.rename(columns={k: v for k, v in rename_map.items() if k in df_raw.columns})
+                df_ex['Exit_Time'] = pd.to_datetime(df_ex['Exit_Time'], utc=True, errors='coerce')
+                df_ex['PnL (%)'] = pd.to_numeric(df_ex.get('pnl_pct', 0.0), errors='coerce').fillna(0.0) * 100.0
+                df_ex['Slippage (%)'] = pd.to_numeric(df_ex.get('slippage_pct', 0.0), errors='coerce').fillna(0.0) * 100.0
+                for r_col in ('Realized_R', 'MFE_R', 'MAE_R', 'Giveback_R'):
+                    if r_col in df_ex.columns:
+                        df_ex[r_col] = pd.to_numeric(df_ex[r_col], errors='coerce')
+                return _enrich_excursion_columns(df_ex.dropna(subset=['Exit_Time']))
+    except Exception:
+        pass
 
     # 2. Secondary: Google Sheets Bridge (Execution_Telemetry tab)
     try:
@@ -316,65 +378,54 @@ def fetch_timescaledb_telemetry():
             df_sh['Exit_Time'] = pd.to_datetime(df_sh['Exit_Time'], utc=True, errors='coerce')
             for col in ['Entry_Price', 'Intended', 'Exit_Price', 'PnL (%)', 'Slippage (%)', 'Realized_R', 'MFE_R', 'MAE_R']:
                 if col in df_sh.columns:
-                    df_sh[col] = pd.to_numeric(df_sh[col], errors='coerce').fillna(0.0)
-            df_sh['Result'] = df_sh['PnL (%)'].apply(lambda x: 'Win' if x > 0 else 'Loss')
-            # Convert R-multiples back to approximate % excursions if MFE_R/MAE_R are present
-            df_sh['MAE (%)'] = np.minimum(df_sh['PnL (%)'], 0) - abs(df_sh['Slippage (%)'])
-            df_sh['MFE (%)'] = np.maximum(df_sh['PnL (%)'], 0) + abs(df_sh['Slippage (%)'])
-            return df_sh.dropna(subset=['Exit_Time']).sort_values('Exit_Time')
+                    df_sh[col] = pd.to_numeric(df_sh[col], errors='coerce')
+            df_sh['PnL (%)'] = df_sh['PnL (%)'].fillna(0.0)
+            df_sh['Slippage (%)'] = df_sh['Slippage (%)'].fillna(0.0)
+            return _enrich_excursion_columns(df_sh.dropna(subset=['Exit_Time']).sort_values('Exit_Time'))
     except Exception:
         pass
 
     return pd.DataFrame()
 
+
 @st.cache_data(ttl=60)
 def fetch_timescaledb_canary_history():
-    """
-    Fetches the historical CI/CD pipeline gate telemetry (MMD and PSR) 
-    from the canonical_signals table in TimescaleDB.
-    """
-    if 'timescaledb' not in st.secrets or not st.secrets["timescaledb"].get("HOST"):
-        return pd.DataFrame()
-
+    """Fetches historical CI/CD pipeline gate telemetry (MMD and PSR) scoped to the active 12-ticker fleet."""
     try:
-        import psycopg2
-        db_host = st.secrets["timescaledb"]["HOST"]
-        
-        conn = psycopg2.connect(
-            host=db_host,
-            port=st.secrets["timescaledb"].get("PORT", "5432"),
-            user=st.secrets["timescaledb"].get("USER", "aqi_admin"),
-            password=st.secrets["timescaledb"].get("PASSWORD", "aqi_secure_db_pass_2026"),
-            dbname=st.secrets["timescaledb"].get("DB_NAME", "aqi_telemetry"),
-            connect_timeout=3
-        )
-        
-        # Extract MMD (drift_status) and PSR (psr_score) directly from the JSONB metadata payload
-        # Removed the strict 'environment' filter to capture all canonical inference runs
+        conn = _open_timescale_conn()
+        if conn is None:
+            return pd.DataFrame()
+
+        active_syms = tuple(load_global_config().get("asset_index_map", {}).keys())
         query = """
-        SELECT 
-            time as "Timestamp",
-            symbol as "Ticker",
-            COALESCE(NULLIF(metadata->>'psr_score', 'null'), '0')::numeric as "PSR",
-            COALESCE(NULLIF(metadata->>'drift_status', 'null'), '0')::numeric as "MMD"
-        FROM canonical_signals 
+        SELECT
+            time AS "Timestamp",
+            symbol AS "Ticker",
+            COALESCE(
+                NULLIF(metadata->>'psr_score', 'null'),
+                NULLIF(metadata->'metadata'->>'psr_score', 'null'),
+                '0'
+            )::numeric AS "PSR",
+            COALESCE(
+                NULLIF(metadata->>'drift_status', 'null'),
+                NULLIF(metadata->'metadata'->>'drift_status', 'null'),
+                '0'
+            )::numeric AS "MMD"
+        FROM canonical_signals
+        WHERE symbol = ANY(%s)
         ORDER BY time ASC
         """
-        df_canary = pd.read_sql(query, conn)
+        df_canary = pd.read_sql(query, conn, params=(list(active_syms),))
         conn.close()
-        
+
         if not df_canary.empty:
             df_canary['Timestamp'] = pd.to_datetime(df_canary['Timestamp'], utc=True)
-            # Resample to get the Daily Fleet Average
-            df_daily = df_canary.set_index('Timestamp').resample('D').mean(numeric_only=True).dropna().reset_index()
-            return df_daily
-            
+            return df_canary.set_index('Timestamp').resample('D').mean(numeric_only=True).dropna().reset_index()
+
         return pd.DataFrame()
-    except ImportError:
+    except Exception:
         return pd.DataFrame()
-    except Exception as e:
-        st.warning(f"TimescaleDB Canary Fetch Error: {e}")
-        return pd.DataFrame()
+
 
 @st.cache_data(ttl=60)
 def read_bot_logs():
@@ -511,51 +562,33 @@ def get_account_data(_api):
 
 @st.cache_data(ttl=3600)
 def load_global_config(config_path='config_Alpaca_REAL_V2.json'):
-    """Dynamically loads the master configuration for Universe Mapping."""
-    # Force Mission Control to strictly use the 12-ticker production matrix
-    return {
+    """Returns the authoritative 12-ticker V11.1 production universe mapping."""
+    fallback_config = {
         "asset_index_map": {
-        # 1. TECHNOLOGY (XLK)
-        "IONQ": "Tech/Quantum",
-        "NTNX": "Tech/Cloud",
-        "ZETA": "Tech/Software",
-        "MARA": "Tech/Compute",
-        "PYPL": "Tech/FinTech",
-        
-        # 2. FINANCIAL SERVICES (XLF)
-        "SOFI": "Financials",
-        
-        # 3. COMMUNICATION SERVICES (XLC)
-        "SNAP": "Communication Services",
-        "ASTS": "Communication Services",
-        
-        # 4. CONSUMER CYCLICAL / DISCRETIONARY (XLY)
-        "RIVN": "Consumer Cyclical",
-        
-        # 5. INDUSTRIALS & DEFENSE (XLI)
-        "ONDS": "Industrials",
-        
-        # 6. ENERGY & CLEAN TECH (XLE)
-        "RUN":  "Energy",
-        "ENPH": "Energy"
+            "IONQ": "Tech/Quantum",
+            "NTNX": "Tech/Cloud",
+            "ZETA": "Tech/Software",
+            "MARA": "Tech/Compute",
+            "PYPL": "Tech/FinTech",
+            "SOFI": "Financials",
+            "SNAP": "Communication Services",
+            "ASTS": "Communication Services",
+            "RIVN": "Consumer Cyclical",
+            "ONDS": "Industrials",
+            "RUN":  "Energy",
+            "ENPH": "Energy",
+        }
     }
-    }
-
     try:
         if os.path.exists(ALPACA_CONFIG_PATH):
-            target_path = ALPACA_CONFIG_PATH
-        else:
-            return fallback_config 
-
-        with open(target_path, 'r') as f:
-            data = json.load(f)
-            if "asset_index_map" not in data:
+            with open(ALPACA_CONFIG_PATH, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
                 data["asset_index_map"] = fallback_config["asset_index_map"]
-            return data
-            
-    except Exception as e:
-        print(f"Config Load Warning: {e}. Defaulting to hardcoded map.") 
-        return fallback_config
+                return data
+    except Exception:
+        pass
+    return fallback_config
 
 def extract_bot_states(logs):
     """Extracts the exact number of tickers in each state from the end-of-cycle log."""
@@ -680,6 +713,8 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
     if bot_state is None:
         bot_state = {}
 
+    active_universe = set(load_global_config().get("asset_index_map", {}).keys())
+
     live_metrics = {}
     if df_ex is not None and not df_ex.empty:
         for t, group in df_ex.groupby('Ticker'):
@@ -694,7 +729,11 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
             mean_pnl = recent_group['PnL (%)'].mean()
             if recent_trades >= 2:
                 std_pnl = recent_group['PnL (%)'].std(ddof=1)
-                raw_ir = float((mean_pnl / std_pnl) * ((252.0 / 5.0) ** 0.5)) if (pd.notna(std_pnl) and std_pnl > 1e-9) else (10.0 if mean_pnl > 0 else (-10.0 if mean_pnl < 0 else 0.0))
+                raw_ir = (
+                    float((mean_pnl / std_pnl) * ((252.0 / 5.0) ** 0.5))
+                    if (pd.notna(std_pnl) and std_pnl > 1e-9)
+                    else (10.0 if mean_pnl > 0 else (-10.0 if mean_pnl < 0 else 0.0))
+                )
                 ir = float(np.clip(raw_ir, -10.0, 10.0))
             else:
                 ir = 0.0
@@ -703,7 +742,7 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                 'Live WR': wr,
                 'Live IR': ir,
                 'Trades': recent_trades,
-                'Total Trades': total_trades
+                'Total Trades': total_trades,
             }
 
     signals = {}
@@ -714,7 +753,16 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
     last_run_str = "Unknown"
     neo4j_status = "Unknown"
 
-    json_signals = bot_state.get("tickers", bot_state.get("signals", {}))
+    raw_sig = bot_state.get("signals") if isinstance(bot_state.get("signals"), dict) else {}
+    raw_tkr = bot_state.get("tickers") if isinstance(bot_state.get("tickers"), dict) else {}
+    merged_signals = {}
+    for src in (raw_sig, raw_tkr):
+        for k, v in src.items():
+            if isinstance(v, dict):
+                sym_u = str(k).strip().upper()
+                if not active_universe or sym_u in active_universe:
+                    merged_signals.setdefault(sym_u, {}).update(v)
+
     action_map = {0: "HOLD", 1: "LONG", 2: "SHORT", 3: "CLOSE"}
 
     def _find_threshold(d):
@@ -730,219 +778,235 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                     return res
         return None
 
-    for ticker, data in json_signals.items():
-        if isinstance(data, dict):
-            meta_blk = data.get("canonical_signal", {}).get("metadata", {})
-            if not isinstance(meta_blk, dict):
-                meta_blk = {}
+    for ticker, data in merged_signals.items():
+        canon_blk = data.get("canonical_signal") if isinstance(data.get("canonical_signal"), dict) else {}
+        meta_blk = canon_blk.get("metadata") if isinstance(canon_blk.get("metadata"), dict) else {}
+        model_cfg = canon_blk.get("model_config") if isinstance(canon_blk.get("model_config"), dict) else {}
+        tearsheet_cfg = data.get("tearsheet_metrics") if isinstance(data.get("tearsheet_metrics"), dict) else {}
 
-            raw_action = data.get("action", 0)
-            if isinstance(raw_action, str):
-                try:
-                    raw_action = int(raw_action)
-                except ValueError:
-                    raw_action = 0
-
-            raw_conf = data.get("confidence_score", data.get("confidence", 0.0))
-            conf_val = float(raw_conf or 0.0) * 100.0
-            readiness_raw = str(
-                data.get("readiness_status")
-                or meta_blk.get("readiness_status")
-                or "UNKNOWN"
-            ).strip().upper()
-            is_probation = bool(
-                data.get("probation_high_conviction")
-                or meta_blk.get("probation_high_conviction", False)
-                or readiness_raw.startswith("PROBATION")
+        raw_action = data.get("action", 0)
+        if isinstance(raw_action, str):
+            norm_a = raw_action.strip().upper().replace(" ", "_")
+            raw_action = (
+                int(norm_a) if norm_a.isdigit()
+                else {"HOLD": 0, "GO_LONG": 1, "LONG": 1, "GO_SHORT": 2, "SHORT": 2, "CLOSE_POSITION": 3, "CLOSE": 3}.get(norm_a, 0)
             )
-            raw_floor_val = (
-                data.get("applied_confidence_threshold")
-                or meta_blk.get("applied_confidence_threshold")
-                or (0.48 if is_probation else 0.43)
+
+        raw_conf = data.get("confidence_score", data.get("confidence", meta_blk.get("confidence_score", 0.0)))
+        conf_val = float(raw_conf or 0.0) * 100.0
+        readiness_raw = str(
+            data.get("readiness_status")
+            or meta_blk.get("readiness_status")
+            or "UNKNOWN"
+        ).strip().upper()
+        payload_lifecycle = str(
+            data.get("lifecycle_phase")
+            or meta_blk.get("lifecycle_phase")
+            or ""
+        ).strip().upper()
+        deployment = str(
+            data.get(
+                "deployment_status",
+                data.get("lifecycle_stage", meta_blk.get("deployment_status", model_cfg.get("deployment_status", tearsheet_cfg.get("deployment_status", "PRODUCTION_DEPLOYED")))),
             )
-            raw_floor_f = float(raw_floor_val)
-            if is_probation:
-                p_min = 0.42 if abs(raw_floor_f - 0.42) < 1e-4 else 0.43
-                applied_conf_floor = float(np.clip(raw_floor_f, p_min, 0.50))
-            else:
-                applied_conf_floor = float(np.clip(raw_floor_f, 0.43, 0.45))
+        )
 
-            sig_text = data.get("signal", "HOLD (Unknown)")
-            mapped_action = action_map.get(raw_action, "HOLD")
-            current_atr = abs(float(data.get("atr_norm", 0.03) or 0.03))
+        is_probation = bool(
+            data.get("probation_high_conviction")
+            or meta_blk.get("probation_high_conviction", False)
+            or readiness_raw.startswith("PROBATION")
+        )
+        raw_floor_val = (
+            data.get("applied_confidence_threshold")
+            or meta_blk.get("applied_confidence_threshold")
+            or (0.48 if is_probation else 0.43)
+        )
+        raw_floor_f = float(raw_floor_val)
+        if is_probation:
+            p_min = 0.42 if abs(raw_floor_f - 0.42) < 1e-4 else 0.43
+            applied_conf_floor = float(np.clip(raw_floor_f, p_min, 0.50))
+        else:
+            applied_conf_floor = float(np.clip(raw_floor_f, 0.43, 0.45))
 
-            neural_conviction[ticker] = {
-                "Confidence": conf_val,
+        is_vetoed_slot = (
+            readiness_raw in ("SUSPENDED_BASE_EDGE", "SUSPENDED_DRIFT", "SUSPENDED_EARNINGS", "ABORTED", "FAILED_VALIDATION", "OFFLINE", "QUARANTINED")
+            or payload_lifecycle == "ABORTED"
+            or "QUARANTINE" in deployment.upper()
+        )
+
+        sig_text = str(data.get("signal", "HOLD (Unknown)"))
+        mapped_action = "HOLD" if is_vetoed_slot else action_map.get(raw_action, "HOLD")
+        current_atr = abs(float(data.get("atr_norm", meta_blk.get("atr_norm", 0.03)) or 0.03))
+
+        neural_conviction[ticker] = {
+            "Confidence": conf_val,
+            "Action": mapped_action,
+            "ATR": current_atr,
+            "ConfFloor": applied_conf_floor * 100.0,
+            "IsProbation": is_probation,
+        }
+
+        if is_vetoed_slot or "Hold" in sig_text or "Suppressed" in sig_text:
+            signals[ticker] = "⏸️ " + sig_text
+        elif "Error" in sig_text:
+            signals[ticker] = "❌ " + sig_text
+        else:
+            signals[ticker] = "✅ " + sig_text
+
+        if not is_vetoed_slot and conf_val >= (applied_conf_floor * 100.0) and mapped_action in ("LONG", "SHORT"):
+            tag = "🔥 Screaming Setup" if conf_val > 75.0 else "⚡ High Conviction"
+            watchlist.append({
+                "Ticker": ticker,
                 "Action": mapped_action,
-                "ATR": current_atr,
-                "ConfFloor": applied_conf_floor * 100.0,
-                "IsProbation": is_probation,
-            }
+                "Conf": f"{conf_val:.1f}%",
+                "Floor": f"{applied_conf_floor * 100:.0f}%",
+                "Status": tag,
+            })
 
-            if "Hold" in sig_text or "Suppressed" in sig_text:
-                signals[ticker] = "⏸️ " + sig_text
-            elif "Error" in sig_text:
-                signals[ticker] = "❌ " + sig_text
+        if "base_ir" in data or "base_ir" in meta_blk:
+            base_ir = float(data.get("base_ir", meta_blk.get("base_ir", 0.0)) or 0.0)
+            base_wr = float(data.get("base_wr", meta_blk.get("base_wr", 0.0)) or 0.0) * 100.0
+            base_mdd = data.get("base_mdd_days", 0)
+
+            payload_live_ir = data.get("live_ir", meta_blk.get("live_ir"))
+            payload_live_wr = data.get("live_wr", meta_blk.get("live_wr"))
+            payload_live_trades = data.get("live_trades", meta_blk.get("live_trades"))
+            total_trades = live_metrics.get(ticker, {}).get('Total Trades', 0)
+
+            if payload_live_trades is not None:
+                live_trades = int(payload_live_trades)
+                raw_l_ir = float(payload_live_ir) if payload_live_ir is not None else 0.0
+                live_ir = 0.0 if live_trades < 2 else float(np.clip(raw_l_ir, -10.0, 10.0))
+                live_wr = float(payload_live_wr) * 100.0 if payload_live_wr is not None else 0.0
+                total_trades = max(total_trades, live_trades)
             else:
-                signals[ticker] = "✅ " + sig_text
+                live_trades = live_metrics.get(ticker, {}).get('Trades', 0)
+                raw_l_ir = float(payload_live_ir) if payload_live_ir is not None else live_metrics.get(ticker, {}).get('Live IR', 0.0)
+                live_ir = 0.0 if live_trades < 2 else float(np.clip(raw_l_ir, -10.0, 10.0))
+                live_wr = live_metrics.get(ticker, {}).get('Live WR', 0.0)
 
-            if conf_val >= (applied_conf_floor * 100.0) and mapped_action != "HOLD":
-                tag = "🔥 Screaming Setup" if conf_val > 75.0 else "⚡ High Conviction"
-                watchlist.append({
-                    "Ticker": ticker,
-                    "Action": mapped_action,
-                    "Conf": f"{conf_val:.1f}%",
-                    "Floor": f"{applied_conf_floor*100:.0f}%",
-                    "Status": tag
-                })
+            mdd_val = data.get("mdd_days", 0)
+            readiness_status = "READY" if readiness_raw.startswith("PROBATION") else readiness_raw
 
-            if "base_ir" in data:
-                base_ir = float(data.get("base_ir", 0.0))
-                base_wr = float(data.get("base_wr", 0.0)) * 100.0
-                base_mdd = data.get("base_mdd_days", 0)
+            if live_trades >= 15 and live_ir >= 1.0 and readiness_status not in ("SUSPENDED_EARNINGS", "SUSPENDED_BASE_EDGE", "SUSPENDED_DRIFT"):
+                readiness_status = "READY"
 
-                payload_live_ir = data.get("live_ir", meta_blk.get("live_ir"))
-                payload_live_wr = data.get("live_wr", meta_blk.get("live_wr"))
-                payload_live_trades = data.get("live_trades", meta_blk.get("live_trades"))
-                total_trades = live_metrics.get(ticker, {}).get('Total Trades', 0)
+            if readiness_status == "SUSPENDED_EARNINGS":
+                status_clean = "🟡 QUARANTINED (EARNINGS SHIELD)"
+                decay_val = 1.0
+                lifecycle_stage = "🛡️ HALTED (Corporate Action)"
+            elif readiness_status == "SUSPENDED_DRIFT":
+                status_clean = "🟠 QUARANTINED (MMD Drift Ceiling)"
+                decay_val = 0.0
+                lifecycle_stage = "🛑 CASH-HOLD QUARANTINE"
+            elif readiness_status in ("FAILED_VALIDATION", "OFFLINE"):
+                status_clean = f"🔴 HALTED ({readiness_status})"
+                decay_val = 0.0
+                lifecycle_stage = "🔴 HALTED"
+            elif readiness_status == "SUSPENDED_BASE_EDGE" or "QUARANTINE" in deployment.upper() or (
+                base_ir <= 0.0 and not is_probation and readiness_status not in ["READY", "SUSPENDED_EARNINGS", "ABORTED"]
+            ):
+                status_clean = "🔴 QUARANTINED (Negative Base Edge)"
+                decay_val = 0.0
+                lifecycle_stage = "🛑 CASH-HOLD QUARANTINE"
+            elif readiness_status == "ABORTED" or payload_lifecycle == "ABORTED":
+                status_clean = "🔴 ABORTED (Critical Early Failure)"
+                decay_val = 1.0
+                lifecycle_stage = "🔴 HALTED"
+            elif readiness_status == "READY" and is_probation and live_trades < 5:
+                status_clean = f"🟡 PROBATIONARY ({applied_conf_floor * 100:.0f}% Floor)"
+                decay_val = 1.0
+                lifecycle_stage = "🟡 PROBATION (Warming Up)"
+            elif readiness_status == "READY" and base_ir <= 0.0:
+                status_clean = "🟢 OPTIMAL (Empirical Override)"
+                decay_val = 1.0
+                lifecycle_stage = "🟢 ACTIVE (Production)"
+            else:
+                decay_val = (live_ir / base_ir) if (live_trades >= 5 and base_ir > 0) else 1.0
 
-                if payload_live_trades is not None:
-                    live_trades = int(payload_live_trades)
-                    raw_l_ir = float(payload_live_ir) if payload_live_ir is not None else 0.0
-                    live_ir = 0.0 if live_trades < 2 else float(np.clip(raw_l_ir, -10.0, 10.0))
-                    live_wr = float(payload_live_wr) * 100.0 if payload_live_wr is not None else 0.0
-                    total_trades = max(total_trades, live_trades)
+                # Exact parity with Quantum_Analysis_V11_1.py alpha-decay rule (0.30 & live_ir < 0.25)
+                if live_trades >= 5:
+                    if live_ir < 0.0 or (base_ir > 0 and live_ir < 0.25 and decay_val < 0.30):
+                        status_clean = "🔴 DEGRADED"
+                    elif decay_val >= 0.70:
+                        status_clean = "🟢 OPTIMAL"
+                    else:
+                        status_clean = "🟡 STABLE"
                 else:
-                    live_trades = live_metrics.get(ticker, {}).get('Trades', 0)
-                    raw_l_ir = float(payload_live_ir) if payload_live_ir is not None else live_metrics.get(ticker, {}).get('Live IR', 0.0)
-                    live_ir = 0.0 if live_trades < 2 else float(np.clip(raw_l_ir, -10.0, 10.0))
-                    live_wr = live_metrics.get(ticker, {}).get('Live WR', 0.0)
+                    if 3 <= live_trades < 5 and (live_ir <= -2.0 or (live_wr == 0.0 and live_ir < 0.0)):
+                        status_clean = "🔴 ABORTED (Critical Early Failure)"
+                    else:
+                        status_clean = "🟢 OPTIMAL (Warming Up)"
 
-                mdd_val = data.get("mdd_days", 0)
-                readiness_status = "READY" if readiness_raw.startswith("PROBATION") else readiness_raw
-                payload_lifecycle = str(
-                    data.get("lifecycle_phase")
-                    or meta_blk.get("lifecycle_phase")
-                    or ""
-                ).strip().upper()
-
-                if live_trades >= 15 and live_ir >= 1.0 and readiness_status not in ("SUSPENDED_EARNINGS", "SUSPENDED_BASE_EDGE"):
-                    readiness_status = "READY"
-
-                if readiness_status == "SUSPENDED_EARNINGS":
-                    status_clean = "🟡 QUARANTINED (EARNINGS SHIELD)"
-                    decay_val = 1.0
-                    lifecycle_stage = "🛡️ HALTED (Corporate Action)"
-                elif readiness_status == "SUSPENDED_DRIFT":
-                    status_clean = "🟠 QUARANTINED (MMD Drift Ceiling)"
-                    decay_val = 0.0
-                    lifecycle_stage = "🛑 CASH-HOLD QUARANTINE"
-                elif readiness_status in ("FAILED_VALIDATION", "OFFLINE"):
-                    status_clean = f"🔴 HALTED ({readiness_status})"
-                    decay_val = 0.0
-                    lifecycle_stage = "🔴 HALTED"
-                elif readiness_status == "SUSPENDED_BASE_EDGE" or (
-                    base_ir <= 0.0 and not is_probation and readiness_status not in ["READY", "SUSPENDED_EARNINGS", "ABORTED"]
-                ):
-                    status_clean = "🔴 QUARANTINED (Negative Base Edge)"
-                    decay_val = 0.0
-                    lifecycle_stage = "🔴 HALTED"
-                elif readiness_status == "ABORTED" or payload_lifecycle == "ABORTED":
-                    status_clean = "🔴 ABORTED (Critical Early Failure)"
-                    decay_val = 1.0
-                    lifecycle_stage = "🔴 HALTED"
-                elif readiness_status == "READY" and is_probation and live_trades < 5:
-                    status_clean = f"🟡 PROBATIONARY ({applied_conf_floor*100:.0f}% Floor)"
-                    decay_val = 1.0
-                    lifecycle_stage = "🟡 PROBATION (Warming Up)"
-                elif readiness_status == "READY" and base_ir <= 0.0:
-                    status_clean = "🟢 OPTIMAL (Empirical Override)"
-                    decay_val = 1.0
+                if "OPTIMAL" in status_clean:
                     lifecycle_stage = "🟢 ACTIVE (Production)"
-                else:
-                    if live_trades >= 5 and base_ir > 0:
-                        decay_val = live_ir / base_ir
-                    else:
-                        decay_val = 1.0
+                elif "STABLE" in status_clean:
+                    lifecycle_stage = "🟡 MATURE (Monitoring)"
+                elif "DEGRADED" in status_clean:
+                    lifecycle_stage = "🔴 DEPRECATED (Pending Rollback)" if mdd_val > 42 else "🟠 DRIFTING (Requires Retraining)"
+                elif "ABORTED" in status_clean:
+                    lifecycle_stage = "🔴 HALTED"
 
-                    if live_trades >= 5:
-                        if live_ir < 0.0:
-                            status_clean = "🔴 DEGRADED"
-                        elif decay_val >= 0.7:
-                            status_clean = "🟢 OPTIMAL"
-                        elif decay_val >= 0.4:
-                            status_clean = "🟡 STABLE"
-                        else:
-                            status_clean = "🔴 DEGRADED"
-                    else:
-                        if 3 <= live_trades < 5 and (live_ir <= -2.0 or (live_wr == 0.0 and live_ir < 0.0)):
-                            status_clean = "🔴 ABORTED (Critical Early Failure)"
-                        else:
-                            status_clean = "🟢 OPTIMAL (Warming Up)"
+            mmd_drift = float(data.get("drift_status", meta_blk.get("drift_status", 0.0)) or 0.0)
+            extracted_limit = _find_threshold(data)
+            volatility_scaled_limit = float(np.clip(current_atr * 6.5, 0.35, 0.45))
+            if extracted_limit is None or extracted_limit <= 0.10:
+                dynamic_mmd_limit = volatility_scaled_limit
+            else:
+                dynamic_mmd_limit = min(0.45, max(float(extracted_limit), volatility_scaled_limit))
 
-                    if "OPTIMAL" in status_clean:
-                        lifecycle_stage = "🟢 ACTIVE (Production)"
-                    elif "STABLE" in status_clean:
-                        lifecycle_stage = "🟡 MATURE (Monitoring)"
-                    elif "DEGRADED" in status_clean:
-                        lifecycle_stage = "🔴 DEPRECATED (Pending Rollback)" if mdd_val > 42 else "🟠 DRIFTING (Requires Retraining)"
-                    elif "ABORTED" in status_clean:
-                        lifecycle_stage = "🔴 HALTED"
+            mmd_attribution = data.get("mmd_attribution") or meta_blk.get("mmd_attribution") or {}
+            canary_eligible = bool(data.get("canary_promotion_eligible", meta_blk.get("canary_promotion_eligible", False)))
+            shadow_trades = int(data.get("shadow_trades", meta_blk.get("shadow_trades", 0)) or 0)
+            psr_score = float(
+                data.get("psr_score", meta_blk.get("psr_score", model_cfg.get("psr_score", tearsheet_cfg.get("psr_score", 0.0))))
+                or 0.0
+            )
 
-                mmd_drift = float(data.get("drift_status", 0.0))
-                model_cfg = data.get("canonical_signal", {}).get("model_config", {})
-                tearsheet_cfg = data.get("tearsheet_metrics", {})
+            # Resolve active model input feature count (15-feat V11.1 vs 30-feat surviving incumbent)
+            feat_count = data.get("input_size") or meta_blk.get("input_size") or model_cfg.get("input_size")
+            if feat_count is None:
+                opt_cfg_path = os.path.join(MODELS_DIR, f"ppo_{ticker}_1d_opt_config.json")
+                if os.path.exists(opt_cfg_path):
+                    try:
+                        with open(opt_cfg_path, 'r', encoding='utf-8') as cf:
+                            feat_count = json.load(cf).get("input_size")
+                    except Exception:
+                        feat_count = None
 
-                extracted_limit = _find_threshold(data)
-                volatility_scaled_limit = float(np.clip(current_atr * 6.5, 0.35, 0.45))
-                if extracted_limit is None or extracted_limit <= 0.10:
-                    dynamic_mmd_limit = volatility_scaled_limit
-                else:
-                    dynamic_mmd_limit = min(0.45, max(float(extracted_limit), volatility_scaled_limit))
+            if readiness_status in ("SUSPENDED_BASE_EDGE", "SUSPENDED_DRIFT") or deployment.upper() == "QUARANTINED_CASH":
+                deployment = "QUARANTINED_CASH"
+                lifecycle_stage = "🛑 CASH-HOLD QUARANTINE"
 
-                mmd_attribution = data.get("mmd_attribution") or meta_blk.get("mmd_attribution") or {}
-                canary_eligible = bool(data.get("canary_promotion_eligible", meta_blk.get("canary_promotion_eligible", False)))
-                shadow_trades = int(data.get("shadow_trades", meta_blk.get("shadow_trades", 0)))
-
-                psr_score = data.get("psr_score", model_cfg.get("psr_score", tearsheet_cfg.get("psr_score", 0.0)))
-                deployment = data.get(
-                    "deployment_status",
-                    data.get("lifecycle_stage", model_cfg.get("deployment_status", tearsheet_cfg.get("deployment_status", "PRODUCTION_DEPLOYED")))
-                )
-
-                if readiness_status in ("SUSPENDED_BASE_EDGE", "SUSPENDED_DRIFT") or str(deployment).upper() == "QUARANTINED_CASH":
-                    deployment = "QUARANTINED_CASH"
-                    lifecycle_stage = "🛑 CASH-HOLD QUARANTINE"
-
-                model_health[ticker] = {
-                    "Status": status_clean,
-                    "Lifecycle": lifecycle_stage,
-                    "Base IR": base_ir,
-                    "Live IR": live_ir,
-                    "Base WR": base_wr,
-                    "Live WR": live_wr,
-                    "Decay": decay_val,
-                    "MDD": mdd_val,
-                    "Base MDD": base_mdd,
-                    "Trades": live_trades,
-                    "Total Trades": total_trades,
-                    "Shadow Trades": shadow_trades,
-                    "Canary Eligible": canary_eligible,
-                    "MMD": mmd_drift,
-                    "MMD Threshold": float(dynamic_mmd_limit),
-                    "MMD Attribution": mmd_attribution,
-                    "PSR": psr_score,
-                    "Deployment": deployment
-                }
+            model_health[ticker] = {
+                "Status": status_clean,
+                "Lifecycle": lifecycle_stage,
+                "Base IR": base_ir,
+                "Live IR": live_ir,
+                "Base WR": base_wr,
+                "Live WR": live_wr,
+                "Decay": decay_val,
+                "MDD": mdd_val,
+                "Base MDD": base_mdd,
+                "Trades": live_trades,
+                "Total Trades": total_trades,
+                "Shadow Trades": shadow_trades,
+                "Canary Eligible": canary_eligible,
+                "MMD": mmd_drift,
+                "MMD Threshold": float(dynamic_mmd_limit),
+                "MMD Attribution": mmd_attribution,
+                "PSR": psr_score,
+                "Deployment": deployment,
+                "Conf Floor": applied_conf_floor,
+                "Input Features": int(feat_count) if feat_count is not None else None,
+            }
 
     ts_pattern = re.compile(r'(\d{4}-\d{2}-\d{2}\s\d{2}:\d{2}:\d{2})')
     for line in reversed(logs):
-        if "Successfully connected to Neo4j" in line:
-            if neo4j_status == "Unknown":
-                neo4j_status = "🟢 Connected"
-        elif "Failed to connect to Neo4j" in line:
-            if neo4j_status == "Unknown":
-                neo4j_status = "🔴 Disconnected"
+        if "Successfully connected to Neo4j" in line and neo4j_status == "Unknown":
+            neo4j_status = "🟢 Connected"
+        elif "Failed to connect to Neo4j" in line and neo4j_status == "Unknown":
+            neo4j_status = "🔴 Disconnected"
 
         if last_run_str == "Unknown":
             match = ts_pattern.search(line)
@@ -960,14 +1024,10 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
     if not model_health and 'saved_model_health' in st.session_state:
         model_health = st.session_state['saved_model_health']
 
-    for ticker, data in neural_conviction.items():
-        if data["Action"] == "":
-            data["Action"] = "HOLD"
-
     final_conviction = {k: v for k, v in neural_conviction.items() if v["Confidence"] > 0}
-    unique_watchlist = {v['Ticker']: v for v in watchlist}.values()
+    unique_watchlist = list({v['Ticker']: v for v in watchlist}.values())
 
-    return last_run_str, last_run_timestamp, signals, list(unique_watchlist), final_conviction, model_health, neo4j_status
+    return last_run_str, last_run_timestamp, signals, unique_watchlist, final_conviction, model_health, neo4j_status
 
 @st.cache_data(ttl=300)
 def get_market_benchmark():
@@ -2904,27 +2964,43 @@ if account:
     else: model_health = st.session_state.get('saved_model_health', {})
 
     status_val = "Unknown"
+    seconds_ago = 999999
     if last_run_dt:
-        seconds_ago = int((datetime.now() - last_run_dt).total_seconds())
+        bne_tz = pytz.timezone('Australia/Brisbane')
+        aware_last_dt = bne_tz.localize(last_run_dt) if last_run_dt.tzinfo is None else last_run_dt.astimezone(bne_tz)
+        seconds_ago = max(0, int((datetime.now(bne_tz) - aware_last_dt).total_seconds()))
         minutes_ago = int(seconds_ago / 60)
         if minutes_ago < 10: status_val = "🟢 Active"
         elif minutes_ago < 60: status_val = f"🟡 Idle ({minutes_ago}m)"
         else: status_val = f"🔴 Stale ({int(minutes_ago/60)}h)"
-    
+
     col4.metric("Bot Status", status_val, delta=f"Last Log: {last_run_str}", delta_color="off")
     if status_val == "🟢 Active" and seconds_ago < 300:
-        st.progress(int(max(0, min(100, (max(0, seconds_ago) / 300.0) * 100))), text=f"⏳ Next Market Scan in ~{max(0, 300 - max(0, seconds_ago))}s")
+        st.progress(int(max(0, min(100, (seconds_ago / 300.0) * 100))), text=f"⏳ Next Market Scan in ~{max(0, 300 - seconds_ago)}s")
 
 st.divider()
 
 hist_df_raw = get_portfolio_history(api)
 hist_df_adj = hist_df_raw.copy()
-roll_df, phys_df = pd.DataFrame(), pd.DataFrame() 
+roll_df, phys_df = pd.DataFrame(), pd.DataFrame()
 
 if not hist_df_raw.empty and account:
-    if hist_df_raw['timestamp'].dt.tz is None: 
+    if hist_df_raw['timestamp'].dt.tz is None:
         hist_df_raw['timestamp'] = hist_df_raw['timestamp'].dt.tz_localize('UTC')
-    hist_df_raw = pd.concat([hist_df_raw, pd.DataFrame([{'timestamp': pd.Timestamp.now(tz='UTC'), 'equity': float(account['equity'])}])], ignore_index=True)
+
+    now_ts_utc = pd.Timestamp.now(tz='UTC')
+    live_eq_val = float(account['equity'])
+    last_hist_dt = hist_df_raw['timestamp'].iloc[-1].normalize()
+    last_hist_eq = float(hist_df_raw['equity'].iloc[-1])
+
+    # Avoid appending a synthetic 0% weekend/duplicate bar that dampens 3D Phase kinematics & 7D/28D Sharpe
+    if last_hist_dt == now_ts_utc.normalize() or (now_ts_utc.weekday() in (5, 6) and abs(live_eq_val - last_hist_eq) < 0.05):
+        hist_df_raw.loc[hist_df_raw.index[-1], 'equity'] = live_eq_val
+    else:
+        hist_df_raw = pd.concat(
+            [hist_df_raw, pd.DataFrame([{'timestamp': now_ts_utc, 'equity': live_eq_val}])],
+            ignore_index=True
+        )
     hist_df_adj = apply_twr_adjustments(hist_df_raw.copy(), alpaca_cash_flows=clean_cash_flows)
 
     # Attach SPY to hist_df_adj so downstream calculations inherit benchmark data
@@ -3308,6 +3384,19 @@ with tab1:
         elif inner_nav == "🔪 Execution & Edge":
             st.markdown("#### ⚖️ Edge Quality")
             e1, e2 = st.columns(2)
+            if not df_ex.empty:
+                if 'Realized_R' in df_ex.columns and df_ex['Realized_R'].notna().any():
+                    e1.metric("Avg Realized R", f"{df_ex['Realized_R'].dropna().mean():+.2f}R")
+                    mfe_cap = (
+                        df_ex['MFE_R'].dropna().mean()
+                        if ('MFE_R' in df_ex.columns and df_ex['MFE_R'].notna().any())
+                        else 0.0
+                    )
+                    e2.metric("Avg MFE Peak", f"+{mfe_cap:.2f}R")
+                else:
+                    wr_ex = (df_ex['Result'] == 'Win').mean() * 100.0
+                    e1.metric("Closed Hit Rate", f"{wr_ex:.1f}%")
+                    e2.metric("Avg Slippage", f"{df_ex['Slippage (%)'].mean() * 100:+.1f} bps")
             st.markdown("#### 🎯 Excursion Analysis (MAE vs MFE)")
             st.caption("Scatter plot of recent closed trades. Identifies if stops are too tight or winners are choked.")
             
@@ -3481,11 +3570,17 @@ with tab1:
             order_data = []
             recent_db = df_ex_db.tail(5).iloc[::-1]
             for _, row in recent_db.iterrows():
+                qty_raw = row.get('Qty_Closed')
+                leg_raw = str(row.get('Leg_Type') or '').strip()
+                if pd.notna(qty_raw) and float(qty_raw) > 0:
+                    qty_str = f"{int(qty_raw)} ({leg_raw})" if leg_raw else str(int(qty_raw))
+                else:
+                    qty_str = leg_raw if leg_raw else "DB (Exited)"
                 order_data.append({
                     "Time": row['Exit_Time'].strftime('%Y-%m-%d %H:%M') if pd.notna(row['Exit_Time']) else "N/A",
                     "Ticker": row['Ticker'],
                     "Side": str(row['Type']).upper(),
-                    "Qty": "DB (Exited)", 
+                    "Qty": qty_str,
                     "Fill Price": f"${row['Exit_Price']:.2f}",
                     "Slippage": f"{row['Slippage (%)']:+.2f}%"
                 })
@@ -3943,7 +4038,7 @@ with tab3:
                 critical_vulns.append(
                     f"<li><span style='color: #ff4b4b;'>🚨 <strong>Compounding Edge Deficit ({edge_score:.1f}/25 Pillar | Lifetime CAGR: {c_all:.1%} | Sharpe: {shp_all_val:.2f} Life / {shp_90_val:.2f} 90D / {shp_28_val:.2f} 28D):</strong></span> "
                     f"Risk controls are institutional-grade, but net compounding is trailing the &gt;1.5 Sharpe / &gt;20% CAGR benchmark. "
-                    f"<em>Action:</em> Track V12 exit-engine payoff lift (18%/15% TP caps + 1.10R ratchet) and audit idle cash drag.</li>"
+                    f"<em>Action:</em> Track V12 exit-engine payoff lift (2% Long / 25% Short TP caps + 1.10R ratchet) and audit idle cash drag.</li>"
                 )
 
             # 2. Active 28D Payoff Compression
@@ -4122,7 +4217,7 @@ with tab3:
         # --- PHASE 4A: V12 EXIT-ENGINE ATTRIBUTION (Pre-V12 vs V12 Ratchet / Core-Runner Audit) ---
         if not df_ex.empty:
             with st.expander("🔬 V12 Exit-Engine Attribution (1.10R Ratchet & Core-Runner Audit)", expanded=False):
-                st.caption("Compares Pre-V12 exits against V12 exits (18%/15% TP caps + 1.10R profit ratchet) to verify whether 1.10R is clipping high-ATR winners.")
+                st.caption("Compares Pre-V12 exits against V12 exits (32%/25% high-ATR TP caps + 1.10R profit ratchet) to verify whether 1.10R is clipping high-ATR winners.")
                 df_attr = df_ex.copy()
                 reason_col = df_attr['exit_reason'].astype(str) if 'exit_reason' in df_attr.columns else pd.Series("", index=df_attr.index)
                 tier_col = df_attr['Ratchet_Tier'].astype(str) if 'Ratchet_Tier' in df_attr.columns else pd.Series("", index=df_attr.index)
@@ -4692,7 +4787,7 @@ with tab5:
             st.divider()
             with st.expander("📖 How to Read This Chart (Simply)", expanded=True):
                 st.write("**This is a map of how the AI 'sorts' stocks in its brain:**")
-                st.write("• Instead of sorting by price, the AI sorts stocks by 30 complex math clues.")
+                st.write("• Instead of sorting by price, the AI sorts stocks by 15 orthogonal market, regime & causal factor clues.")
                 st.write("• **Dots close together:** The AI thinks these stocks look exactly the same right now.")
                 st.write("• **Dots far apart:** The AI thinks these stocks are acting totally differently.")
                 st.write("• **The Colors:** Green = The AI wants to Buy. Red = The AI wants to Sell. Grey = Hold. We want to see all the green dots grouped together and the red dots far away, proving the AI can tell the difference!")
@@ -4757,7 +4852,7 @@ with tab6:
         total_models = len(filtered_health)
         active_prod = sum(
             1 for m in filtered_health.values()
-            if any(tok in m.get('Status', '') for tok in ("OPTIMAL", "PROBATIONARY"))
+            if any(tok in m.get('Status', '') for tok in ("OPTIMAL", "STABLE", "PROBATIONARY"))
             or "ACTIVE" in m.get('Lifecycle', '')
         )
         quarantined = sum(1 for m in filtered_health.values() if "QUARANTINED" in m.get('Status', '') or "HALTED" in m.get('Lifecycle', ''))
@@ -4925,6 +5020,23 @@ with tab6:
             mmd_attr = profile.get('MMD Attribution', {}) or {}
             top_grp = mmd_attr.get('top_driver_group', 'NONE')
             top_feats = mmd_attr.get('top_drifting_features', {})
+            conf_floor_card = float(profile.get('Conf Floor', 0.43) or 0.43)
+            in_feats = profile.get('Input Features')
+
+            if in_feats == 15:
+                schema_badge = (
+                    "<span style='background-color: #163826; color: #00ff41; border: 1px solid #00ff41; "
+                    "padding: 2px 7px; border-radius: 4px; font-size: 0.78em; font-weight: bold; margin-left: 8px;'>"
+                    "15-Feat V11.1</span>"
+                )
+            elif in_feats is not None:
+                schema_badge = (
+                    f"<span style='background-color: #2d2d2d; color: #cccccc; border: 1px solid #555; "
+                    f"padding: 2px 7px; border-radius: 4px; font-size: 0.78em; margin-left: 8px;'>"
+                    f"{in_feats}-Feat Surviving</span>"
+                )
+            else:
+                schema_badge = ""
 
             # Status styling
             if 'OPTIMAL' in status: status_color = '#00ff41'
@@ -4932,7 +5044,6 @@ with tab6:
             elif 'DEGRADED' in status: status_color = '#ffb000'
             else: status_color = '#ff4b4b'
 
-            # Deployment slot resolution
             is_shadow = (deploy_status == "SHADOW_DEPLOYED" or "SHADOW" in str(lifecycle).upper())
 
             if is_shadow and ("QUARANTINED" in status or "HALTED" in str(lifecycle).upper()):
@@ -4942,7 +5053,7 @@ with tab6:
             elif "QUARANTINED" in status or "HALTED" in str(lifecycle).upper():
                 canary_badge = f"<span style='color: #ff4b4b; font-weight: bold;'>🛑 PROD HALTED (Cash Protected) | PSR: {psr_val:.1%}</span>"
             else:
-                canary_badge = f"<span style='color: #00ff41; font-weight: bold;'>🚀 LIVE PRODUCTION | PSR: {psr_val:.1%}</span>"
+                canary_badge = f"<span style='color: #00ff41; font-weight: bold;'>🚀 LIVE PRODUCTION (Floor {conf_floor_card:.0%}) | PSR: {psr_val:.1%}</span>"
 
             canary_promo_badge = (
                 f"<span style='background-color: #00ff41; color: #111; padding: 2px 8px; border-radius: 4px; "
@@ -4962,7 +5073,6 @@ with tab6:
             else:
                 mmd_attr_html = ""
 
-            # Fallback to static 0.35 if the backend threshold wasn't saved
             dynamic_threshold = max(float(profile.get('MMD Threshold', 0.35)), 0.35)
             elevated_threshold = dynamic_threshold * 1.5
 
@@ -4973,44 +5083,48 @@ with tab6:
             else:
                 mmd_badge = f"<span style='color: #00ff41;'>✅ Stable ({mmd_val:.4f})</span>"
 
-            # --- ENHANCED NARRATIVE & SYSTEM DIRECTIVES ---
             ir_diff = live_ir - base_ir
-            
+
             if 'EARNINGS' in status:
                 narrative = "<strong>Condition:</strong> Scheduled corporate earnings/binary event detected within the next 48 hours."
-                directive = "<span style='color: #ffb000;'><strong>System Directive:</strong> 🛡️ <em>Earnings Quarantine.</em> Position force-closed to protect capital from unpredictable extended-hours gap risk.</span>"
+                directive = "<span style='color: #ffb000;'><strong>System Directive:</strong> 🛡️ <em>Earnings Quarantine.</em> Position force-closed to protect capital from extended-hours gap risk.</span>"
             elif 'QUARANTINED' in status:
-                if base_ir > 0.0:
+                if "MMD" in status.upper() or "DRIFT" in status.upper():
+                    narrative = f"<strong>Condition:</strong> Live feature distribution breached the dynamic MMD ceiling ({mmd_val:.4f} &gt; {dynamic_threshold:.2f})."
+                elif base_ir > 0.0:
                     narrative = f"<strong>Condition:</strong> Model holds a positive training blueprint (Base IR: {base_ir:.2f}) but is locked by a backend quarantine flag (check _opt_config.json)."
                 else:
-                    narrative = "<strong>Condition:</strong> The AI failed to find a mathematical edge during weekend training (Base IR &lt; 0)."
-                directive = "<span style='color: #ffb000;'><strong>System Directive:</strong> 🛑 <em>Trading Locked.</em> Capital is protected in cash until the next weekend retraining cycle generates a profitable blueprint.</span>"
+                    narrative = "<strong>Condition:</strong> Both Incumbent and Challenger failed Walk-Forward OOS base-edge hurdles."
+                directive = "<span style='color: #ffb000;'><strong>System Directive:</strong> 🛑 <em>Cash-Hold Quarantine.</em> Capital stays protected in cash until the next Walk-Forward retrain clears OOS thresholds.</span>"
             elif 'ABORTED' in status:
-                narrative = f"<strong>Condition:</strong> The model failed catastrophically in live execution, dropping to an unrecoverable Information Ratio ({live_ir:.2f})."
-                directive = "<span style='color: #ff4b4b;'><strong>System Directive:</strong> ✂️ <em>Kill Switch Activated.</em> All entries halted. The model is quarantined waiting for a complete architectural replacement.</span>"
+                narrative = f"<strong>Condition:</strong> Early post-retrain kill-switch triggered at Live IR {live_ir:.2f} over {live_trades} trades."
+                directive = "<span style='color: #ff4b4b;'><strong>System Directive:</strong> ✂️ <em>Kill Switch Activated.</em> Entries halted pending architectural retraining.</span>"
             elif 'Empirical' in status:
-                narrative = f"<strong>Condition:</strong> Despite a weak training blueprint, the model has proven highly profitable in live execution (Live IR: {live_ir:.2f})."
-                directive = "<span style='color: #00ff41;'><strong>System Directive:</strong> 🚀 <em>Empirical Override.</em> Ignoring training phase limits; allocating capital based strictly on live out-of-sample edge.</span>"
+                narrative = f"<strong>Condition:</strong> Strong post-retrain Live IR ({live_ir:.2f}) overriding low baseline IR."
+                directive = "<span style='color: #00ff41;'><strong>System Directive:</strong> 🚀 <em>Empirical Override.</em> Routing live capital on verified out-of-sample execution edge.</span>"
+            elif 'PROBATIONARY' in status:
+                narrative = f"<strong>Condition:</strong> Newly promoted probationary model collecting post-retrain sample ({live_trades} of 5 trades completed)."
+                directive = f"<span style='color: #569cd6;'><strong>System Directive:</strong> 🟡 <em>Calibrated Probation Gate.</em> Active only on setups clearing the <strong>{conf_floor_card:.0%}</strong> conviction floor.</span>"
             elif live_trades < 5:
-                narrative = f"<strong>Condition:</strong> The model is currently collecting initial live data (Trade {live_trades} of 5 required)."
-                directive = "<span style='color: #569cd6;'><strong>System Directive:</strong> 🔍 <em>Observation Phase.</em> Running at baseline allocation. Edge penalty controls remain disarmed until statistical significance is reached.</span>"
+                narrative = f"<strong>Condition:</strong> Newly promoted READY model collecting post-retrain sample (Trade {live_trades} of 5)."
+                directive = f"<span style='color: #569cd6;'><strong>System Directive:</strong> 🔍 <em>Observation Phase.</em> Running at standard <strong>{conf_floor_card:.0%}</strong> conviction floor while post-retrain stats accumulate.</span>"
             elif live_ir >= base_ir:
-                narrative = f"<strong>Condition:</strong> The model is outperforming its training expectations, generating a Live IR of {live_ir:.2f} (a {ir_diff:+.2f} outperformance)."
-                directive = "<span style='color: #00ff41;'><strong>System Directive:</strong> 🟢 <em>Full Allocation Authorized.</em> The structural edge is intact. Compounding sequence is actively engaged.</span>"
+                narrative = f"<strong>Condition:</strong> Outperforming Walk-Forward blueprint with Live IR {live_ir:.2f} ({ir_diff:+.2f} vs Base)."
+                directive = "<span style='color: #00ff41;'><strong>System Directive:</strong> 🟢 <em>Full Allocation Authorized.</em> Structural edge verified across live fills.</span>"
             else:
-                if decay < 0.4:
-                    narrative = f"<strong>Condition:</strong> Severe alpha decay detected. The Live IR has collapsed to {live_ir:.2f} against a target of {base_ir:.2f}."
-                    directive = "<span style='color: #ff4b4b;'><strong>System Directive:</strong> ⚠️ <em>Capital Constrained.</em> Sizing penalty applied. Risk limits heavily tightened while monitoring for regime recovery or replacement.</span>"
+                if "DEGRADED" in status:
+                    narrative = f"<strong>Condition:</strong> Severe alpha decay detected (Live IR {live_ir:.2f} vs Base {base_ir:.2f}, Decay {decay:.2f})."
+                    directive = "<span style='color: #ff4b4b;'><strong>System Directive:</strong> ⚠️ <em>Capital Constrained (0.50x).</em> Sizing throttled and prioritized in the weekend retraining queue.</span>"
                 else:
-                    narrative = f"<strong>Condition:</strong> Minor edge degradation detected (Live IR: {live_ir:.2f} vs Target: {base_ir:.2f})."
-                    directive = "<span style='color: #ffb000;'><strong>System Directive:</strong> 🟡 <em>Monitoring Active.</em> Standard sizing maintained, but penalty decay algorithm is tracking variance closely.</span>"
+                    narrative = f"<strong>Condition:</strong> Positive live execution (Live IR: {live_ir:.2f} vs Base: {base_ir:.2f}, Decay: {decay:.2f})."
+                    directive = "<span style='color: #00ff41;'><strong>System Directive:</strong> 🟡 <em>Active Monitoring.</em> Standard sizing maintained inside healthy variance bounds.</span>"
 
             card_html = (
                 f"<div style='margin-bottom: 16px; padding: 18px; border-left: 6px solid {status_color}; background-color: #1e1e1e; border-radius: 8px;'>"
-                f"<div style='display: flex; justify-content: space-between; align-items: center;'>"
+                f"<div style='display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px;'>"
                 f"<div><strong style='font-size: 1.3em; color: #fff;'>{ticker}</strong>"
                 f"<span style='background-color: {status_color}; color: #111; padding: 3px 10px; border-radius: 4px; font-size: 0.85em; font-weight: bold; margin-left: 10px;'>{status}</span>"
-                f"{canary_promo_badge}</div>"
+                f"{schema_badge}{canary_promo_badge}</div>"
                 f"<div style='font-size: 0.9em; color: #aaa;'>Slot: {canary_badge}</div>"
                 f"</div>"
                 f"<div style='margin-top: 10px; font-size: 0.9em; color: #aaa;'>"
@@ -5019,7 +5133,7 @@ with tab6:
                 f"{mmd_attr_html}"
                 f"<div style='margin-top: 12px; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; font-size: 0.88em; color: #aaa; background: #252526; padding: 12px; border-radius: 6px;'>"
                 f"<div><strong style='color: #569cd6;'>🏗️ Weekend Training Blueprint</strong><br>Base IR: <strong>{base_ir:.2f}</strong> &nbsp;|&nbsp; Win Rate: {base_wr:.1f}% &nbsp;|&nbsp; MDD Duration: {base_mdd}d</div>"
-                f"<div><strong style='color: #4ec9b0;'>⚡ Live Out-of-Sample Execution (Last {live_trades} of {total_trades} Trades)</strong><br>Live IR: <strong>{live_ir:.2f}</strong> &nbsp;|&nbsp; Win Rate: {live_wr:.1f}% &nbsp;|&nbsp; Edge Decay: <strong>{decay:.2f}</strong></div>"
+                f"<div><strong style='color: #4ec9b0;'>⚡ Post-Retrain Live Execution ({live_trades} Recent / {total_trades} Lifetime)</strong><br>Live IR: <strong>{live_ir:.2f}</strong> &nbsp;|&nbsp; Win Rate: {live_wr:.1f}% &nbsp;|&nbsp; Edge Decay: <strong>{decay:.2f}</strong></div>"
                 f"</div>"
                 f"<div style='margin-top: 12px; font-size: 0.92em; line-height: 1.5; color: #ccc;'>"
                 f"<div style='margin-bottom: 6px;'>{narrative}</div>"
