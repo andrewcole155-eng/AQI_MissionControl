@@ -1,30 +1,90 @@
 """
-AQI Mission Control — Deterministic Research Intelligence UI Panel
+AQI Mission Control — Deterministic Research Intelligence UI Panel (v11.1.0-FROZEN)
 Reads 12-section JSON briefings from observations/diligence_reports/,
+live V11.1 model gate & conviction floors from model_inference_state.json,
 weekly governance audit from research_edge_audit.json, and temporal memory /
 hypothesis lifecycles (read-only) from aqi_intelligence.db,
 with automatic Google Sheets fallback for Streamlit Cloud.
 """
 
+import html
+import json
+import math
 import os
 import re
-import math
-import json
 import sqlite3
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+import gspread
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
-import gspread
+
+HARD_VETO_TOKENS = (
+    "SUSPENDED_BASE_EDGE",
+    "SUSPENDED_DRIFT",
+    "SUSPENDED_EARNINGS",
+    "QUARANTINED",
+    "QUARANTINED_CASH",
+    "ABORTED",
+    "HALTED",
+    "SHADOW",
+    "FAILED_VALIDATION",
+    "OFFLINE",
+)
+
+
+def _resolve_gspread_client() -> Optional[gspread.Client]:
+    """Resolves Google Sheets service account from st.secrets (Cloud) or config JSON (Docker/VPS)."""
+    try:
+        if "gcp_service_account" in st.secrets:
+            return gspread.service_account_from_dict(dict(st.secrets["gcp_service_account"]))
+    except Exception:
+        pass
+
+    root_dir = "/app" if os.path.exists("/app") else "/home/andrew/.ssh/Trading/Alpaca_V2"
+    candidate_paths = [
+        os.path.join(root_dir, "config", "google_creds.json"),
+        "/app/config/google_creds.json",
+        os.path.join(root_dir, "config", "config.json"),
+        os.path.join(root_dir, "config", "config_Alpaca_REAL_V2.json"),
+    ]
+    for path in dict.fromkeys(candidate_paths):
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                continue
+            if "client_email" in data and "private_key" in data:
+                return gspread.service_account_from_dict(data)
+            for key in ("gcp_service_account", "service_account", "google_sheets"):
+                nested = data.get(key)
+                if isinstance(nested, dict) and "client_email" in nested and "private_key" in nested:
+                    return gspread.service_account_from_dict(nested)
+        except Exception:
+            continue
+    return None
+
+
+def _md_bold_to_html(text: str) -> str:
+    """Safely escapes raw text and converts **bold** markers into HTML <strong> tags."""
+    escaped = html.escape(str(text or ""))
+    return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
 
 
 @st.cache_data(ttl=60)
-def _load_briefings(diligence_dir: str) -> Dict[str, Dict[str, Any]]:
-    """Loads *_briefing.json from local disk first, falling back to Google Sheets (Angel_Bot_Logs)."""
+def _load_briefings(
+    diligence_dir: str,
+    monitored_tickers: Optional[Tuple[str, ...]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Loads *_briefing.json from local disk first, supplementing from Google Sheets when needed."""
     briefings: Dict[str, Dict[str, Any]] = {}
+    allowed = {t.strip().upper() for t in monitored_tickers if t.strip()} if monitored_tickers else None
 
     # 1. Primary: Local VPS Disk (when running inside Docker aqi_dashboard)
-    if os.path.isdir(diligence_dir):
+    if diligence_dir and os.path.isdir(diligence_dir):
         for fname in os.listdir(diligence_dir):
             if not fname.endswith("_briefing.json"):
                 continue
@@ -32,27 +92,33 @@ def _load_briefings(diligence_dir: str) -> Dict[str, Dict[str, Any]]:
             try:
                 with open(fpath, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                ticker = str(data.get("ticker") or fname.replace("_briefing.json", "")).upper()
-                briefings[ticker] = data
+                ticker = str(data.get("ticker") or fname.replace("_briefing.json", "")).strip().upper()
+                if ticker and (allowed is None or ticker in allowed):
+                    briefings[ticker] = data
             except Exception:
                 continue
 
-    # 2. Secondary: Google Sheets Bridge (Streamlit Cloud)
-    if not briefings:
+    # 2. Secondary: Google Sheets Bridge (Streamlit Cloud or missing local tickers)
+    need_sheets = (not briefings) or (allowed is not None and len(briefings) < len(allowed))
+    if need_sheets:
         try:
-            credentials = st.secrets["gcp_service_account"]
-            gc = gspread.service_account_from_dict(credentials)
-            sh = gc.open("Angel_Bot_Logs")
-            ws = sh.worksheet("Research_Briefings")
-            rows = ws.get_all_records()
-            for r in rows:
-                raw_json = r.get("Briefing_JSON")
-                if not raw_json:
-                    continue
-                data = json.loads(raw_json)
-                ticker = str(data.get("ticker") or r.get("Ticker", "")).upper()
-                if ticker:
-                    briefings[ticker] = data
+            gc = _resolve_gspread_client()
+            if gc is not None:
+                sh = gc.open("Angel_Bot_Logs")
+                ws = sh.worksheet("Research_Briefings")
+                rows = ws.get_all_records()
+                for r in rows:
+                    raw_json = r.get("Briefing_JSON")
+                    if not raw_json:
+                        continue
+                    data = json.loads(raw_json)
+                    ticker = str(data.get("ticker") or r.get("Ticker", "")).strip().upper()
+                    if not ticker or (allowed is not None and ticker not in allowed):
+                        continue
+                    existing_ts = str(briefings.get(ticker, {}).get("generated_at_utc", ""))
+                    incoming_ts = str(data.get("generated_at_utc", ""))
+                    if ticker not in briefings or incoming_ts > existing_ts:
+                        briefings[ticker] = data
         except Exception:
             pass
 
@@ -66,21 +132,72 @@ def _load_briefings(diligence_dir: str) -> Dict[str, Dict[str, Any]]:
 
 
 @st.cache_data(ttl=60)
+def _load_quant_gate_state(diligence_dir: str) -> Dict[str, Dict[str, Any]]:
+    """Loads V11.1 per-ticker readiness, probation floor, and OOS/Live IR from disk or Sheets."""
+    obs_dir = os.path.dirname(os.path.abspath(diligence_dir)) if diligence_dir else ""
+    candidates = [
+        os.path.join(obs_dir, "model_inference_state.json"),
+        "/app/observations/model_inference_state.json",
+    ]
+    payload: Optional[Dict[str, Any]] = None
+
+    for path in dict.fromkeys(candidates):
+        if path and os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                break
+            except Exception:
+                continue
+
+    if payload is None:
+        try:
+            gc = _resolve_gspread_client()
+            if gc is not None:
+                sh = gc.open("Angel_Bot_Logs")
+                ws = sh.worksheet("Inference_State")
+                chunks = [row[0] for row in ws.col_values(1) if row] if False else ws.col_values(1)
+                if chunks:
+                    payload = json.loads("".join(chunks))
+        except Exception:
+            payload = None
+
+    if not isinstance(payload, dict):
+        return {}
+
+    raw_sig = payload.get("signals") if isinstance(payload.get("signals"), dict) else {}
+    raw_tkr = payload.get("tickers") if isinstance(payload.get("tickers"), dict) else {}
+    merged: Dict[str, Dict[str, Any]] = {}
+    for src in (raw_sig, raw_tkr):
+        for k, v in src.items():
+            if isinstance(v, dict):
+                merged.setdefault(str(k).upper(), {}).update(v)
+    return merged
+
+
+@st.cache_data(ttl=60)
 def _load_edge_audit(diligence_dir: str) -> Optional[Dict[str, Any]]:
-    """Loads the weekly Stage 1 -> Stage 2 audit report if present."""
-    audit_path = os.path.join(diligence_dir, "research_edge_audit.json")
-    if not os.path.exists(audit_path):
-        return None
-    try:
-        with open(audit_path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return None
+    """Loads the weekly Stage 1 -> Stage 2 audit report from diligence_reports/ or observations/."""
+    obs_dir = os.path.dirname(os.path.abspath(diligence_dir)) if diligence_dir else ""
+    candidate_paths = [
+        os.path.join(diligence_dir, "research_edge_audit.json") if diligence_dir else "",
+        os.path.join(obs_dir, "research_edge_audit.json") if obs_dir else "",
+        "/app/observations/diligence_reports/research_edge_audit.json",
+        "/app/observations/research_edge_audit.json",
+    ]
+    for audit_path in dict.fromkeys(candidate_paths):
+        if audit_path and os.path.exists(audit_path):
+            try:
+                with open(audit_path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                continue
+    return None
 
 
 @st.cache_data(ttl=30)
-def _load_sqlite_memory(db_path: str) -> tuple:
-    """Reads assessment history and hypothesis ledger in read-only mode (zero lock contention)."""
+def _load_sqlite_memory(db_path: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Reads assessment history and hypothesis ledger in read-only mode."""
     if not db_path or not os.path.exists(db_path):
         return pd.DataFrame(), pd.DataFrame()
 
@@ -127,6 +244,91 @@ def _load_sqlite_memory(db_path: str) -> tuple:
         return pd.DataFrame(), pd.DataFrame()
 
 
+def _resolve_ticker_gate_summary(
+    ticker: str,
+    b: Dict[str, Any],
+    quant_state_map: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Resolves V11.1 gate badge, conviction floor, and base/live IR for a ticker."""
+    st_entry = quant_state_map.get(ticker.upper(), {})
+    canon = st_entry.get("canonical_signal") if isinstance(st_entry.get("canonical_signal"), dict) else {}
+    meta = canon.get("metadata") if isinstance(canon.get("metadata"), dict) else {}
+
+    readiness = str(
+        st_entry.get("readiness_status")
+        or canon.get("readiness_status")
+        or meta.get("readiness_status")
+        or ""
+    ).strip().upper()
+    health = str(
+        st_entry.get("model_health")
+        or meta.get("model_health")
+        or ""
+    ).strip().upper()
+    deployment = str(
+        st_entry.get("deployment_status")
+        or meta.get("deployment_status")
+        or ""
+    ).strip().upper()
+    is_prob = bool(
+        st_entry.get("probation_high_conviction")
+        or meta.get("probation_high_conviction")
+        or readiness.startswith("PROBATION")
+        or health == "PROBATIONARY"
+    )
+    raw_floor = (
+        st_entry.get("applied_confidence_threshold")
+        or meta.get("applied_confidence_threshold")
+    )
+
+    q_ctx = str(b.get("quant_context", ""))
+    if not readiness and q_ctx:
+        if any(tok in q_ctx.upper() for tok in HARD_VETO_TOKENS):
+            readiness = "QUARANTINED_CASH"
+        elif "PROBATIONARY" in q_ctx.upper():
+            is_prob = True
+            readiness = "READY"
+        else:
+            readiness = "READY"
+
+    if raw_floor is None and q_ctx:
+        m_thr = re.search(r"threshold=([0-9]+(?:\.[0-9]+)?)", q_ctx)
+        m_flr = re.search(r"([0-9]{2})%\s+conviction floor", q_ctx)
+        if m_thr:
+            raw_floor = float(m_thr.group(1))
+        elif m_flr:
+            raw_floor = float(m_flr.group(1)) / 100.0
+
+    floor = float(raw_floor) if raw_floor is not None else (0.48 if is_prob else 0.43)
+    is_vetoed = (
+        any(tok in readiness for tok in HARD_VETO_TOKENS)
+        or any(tok in deployment for tok in ("QUARANTINE", "SHADOW", "HALTED", "ABORTED"))
+        or health in ("QUARANTINED", "ABORTED")
+    )
+
+    if is_vetoed:
+        gate_label = "QUARANTINED (Cash)"
+    elif is_prob:
+        gate_label = f"PROBATION ({floor:.0%})"
+    elif health == "DEGRADED":
+        gate_label = f"DEGRADED ({floor:.0%})"
+    elif readiness:
+        gate_label = f"READY ({floor:.0%})"
+    else:
+        gate_label = "—"
+
+    return {
+        "gate_label": gate_label,
+        "floor": floor,
+        "is_vetoed": is_vetoed,
+        "is_probation": is_prob,
+        "base_ir": st_entry.get("base_ir"),
+        "live_ir": st_entry.get("live_ir"),
+        "live_trades": int(st_entry.get("live_trades", 0) or 0),
+        "signal_str": st_entry.get("signal"),
+    }
+
+
 def _extract_feed_counts(b: Dict[str, Any]) -> Tuple[int, int]:
     """Resolves active/total feed counts across Phase 1 & Phase 2 schema variants."""
     sec = b.get("sections", {})
@@ -165,7 +367,9 @@ def _extract_feed_counts(b: Dict[str, Any]) -> Tuple[int, int]:
     return 3, 5
 
 
-def _extract_price_and_target(b: Dict[str, Any]) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+def _extract_price_and_target(
+    b: Dict[str, Any],
+) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
     """Extracts (latest_close, return_1d_pct, target_mean_price, revenue_growth_decimal)."""
     sec = b.get("sections", {})
     ev_reg = sec.get("12_evidence_register", {}) or {}
@@ -238,12 +442,16 @@ def _alignment_badge_html(alignment: str) -> str:
         bg, fg, label = "#ffb000", "#111111", align
     return (
         f"<span style='background-color:{bg}; color:{fg}; padding:4px 10px; "
-        f"border-radius:4px; font-weight:bold; font-size:0.85em;'>{label}</span>"
+        f"border-radius:4px; font-weight:bold; font-size:0.85em;'>{html.escape(label)}</span>"
     )
 
 
-def _build_plain_english_thesis(ticker: str, b: Dict[str, Any]) -> Dict[str, str]:
-    """Translates raw quantitative + fundamental + universe fields into a plain-English narrative."""
+def _build_plain_english_thesis(
+    ticker: str,
+    b: Dict[str, Any],
+    gate_info: Optional[Dict[str, Any]] = None,
+) -> Dict[str, str]:
+    """Translates quantitative + fundamental + universe fields into HTML-safe narrative strings."""
     sec = b.get("sections", {})
     ev_reg = sec.get("12_evidence_register", {}) or {}
     macro_blk = ev_reg.get("macro", {}) or {}
@@ -255,14 +463,19 @@ def _build_plain_english_thesis(ticker: str, b: Dict[str, Any]) -> Dict[str, str
     direction = str(b.get("quant_direction", "NEUTRAL")).upper()
     alignment = str(b.get("quantamental_alignment", "NEUTRAL")).upper()
     catalyst = str(b.get("primary_catalyst", "No major single catalyst")).strip()
+    g_info = gate_info or {}
 
     close_px, ret_1d, target_px, rev_growth = _extract_price_and_target(b)
     vix_regime = str(macro_blk.get("regime", "NORMAL")).title()
 
-    action_phrase = (
-        "BUY (Go Long)" if direction == "BULLISH"
-        else ("SELL / SHORT" if direction == "BEARISH" else "HOLD / MONITOR")
-    )
+    if g_info.get("is_vetoed"):
+        action_phrase = "QUARANTINED IN CASH (Entry Veto Active)"
+    elif direction == "BULLISH":
+        action_phrase = "BUY (Go Long)"
+    elif direction == "BEARISH":
+        action_phrase = "SELL / SHORT"
+    else:
+        action_phrase = "HOLD / MONITOR"
 
     parts = []
     if close_px is not None:
@@ -272,14 +485,23 @@ def _build_plain_english_thesis(ticker: str, b: Dict[str, Any]) -> Dict[str, str
     else:
         parts.append(f"Current posture for **{ticker}** is **{action_phrase}**.")
 
+    if g_info.get("is_probation"):
+        parts.append(f"Model is operating under a calibrated **{g_info.get('floor', 0.48):.0%}** probationary floor.")
+
     if alignment == "ALIGNED":
         parts.append("Real-world company data and market trends **agree** with this trade.")
     elif alignment == "CONFLICTING":
-        parts.append(f"However, real-world evidence shows **{len(contras)} conflict(s)** against this direction—treat with caution.")
+        parts.append(
+            f"However, real-world evidence shows **{len(contras)} conflict(s)** against this direction—treat with caution."
+        )
     else:
         parts.append("Real-world catalysts are currently quiet or mixed.")
 
     highlights = []
+    if g_info.get("gate_label") and g_info["gate_label"] != "—":
+        highlights.append(f"**V11.1 Gate:** {g_info['gate_label']}")
+    if g_info.get("base_ir") is not None:
+        highlights.append(f"**OOS IR:** {float(g_info['base_ir']):+.2f}")
     if catalyst and "no major" not in catalyst.lower():
         highlights.append(f"**Key Driver:** {catalyst}")
     if univ_blk.get("available"):
@@ -297,7 +519,10 @@ def _build_plain_english_thesis(ticker: str, b: Dict[str, Any]) -> Dict[str, str
         highlights.append(f"**Wall St. Target:** ${target_px:.2f} ({upside:+.1f}%)")
     highlights.append(f"**VIX Regime:** {vix_regime}")
 
-    if alignment == "ALIGNED":
+    if g_info.get("is_vetoed"):
+        verdict_color = "#9ca3af"
+        verdict_title = "🛡️ Bottom Line: Model Quarantined in Cash — Awaiting Walk-Forward Edge Recovery"
+    elif alignment == "ALIGNED":
         verdict_color = "#00ff41"
         verdict_title = "🟢 Bottom Line: Fundamental Tailwinds Confirm AI Signal"
     elif alignment == "CONFLICTING":
@@ -307,11 +532,14 @@ def _build_plain_english_thesis(ticker: str, b: Dict[str, Any]) -> Dict[str, str
         verdict_color = "#ffb000"
         verdict_title = "🟡 Bottom Line: Technical / Quant-Driven Setup (Quiet News Cycle)"
 
+    html_story = _md_bold_to_html(" ".join(parts))
+    html_bullets = " &nbsp;&bull;&nbsp; ".join(_md_bold_to_html(h) for h in highlights)
+
     return {
         "color": verdict_color,
-        "title": verdict_title,
-        "story": " ".join(parts),
-        "bullets": " &nbsp;&bull;&nbsp; ".join(highlights),
+        "title": html.escape(verdict_title),
+        "story": html_story,
+        "bullets": html_bullets,
     }
 
 
@@ -322,19 +550,40 @@ def _render_price_target_chart(
     direction: str,
     hurdle_pct: float = 5.0,
 ) -> None:
-    """Renders a horizontal price & volatility-scaled hurdle map."""
-    is_bull = str(direction).upper() != "BEARISH"
+    """Renders a direction-accurate horizontal price & volatility-scaled hurdle map."""
+    dir_u = str(direction).upper()
     h_frac = hurdle_pct / 100.0
-    confirm_px = close_px * (1.0 + h_frac if is_bull else 1.0 - h_frac)
-    invalid_px = close_px * (1.0 - h_frac if is_bull else 1.0 + h_frac)
 
-    points_x = [invalid_px, close_px, confirm_px]
-    points_labels = [
-        f"Vol Stop / Invalid<br>${invalid_px:.2f} (-{hurdle_pct:.1f}%)",
-        f"Current Price<br>${close_px:.2f}",
-        f"Vol Confirm<br>${confirm_px:.2f} (+{hurdle_pct:.1f}%)",
-    ]
-    points_colors = ["#ff4b4b", "#ffffff", "#00ff41"]
+    if dir_u == "BEARISH":
+        confirm_px = close_px * (1.0 - h_frac)
+        invalid_px = close_px * (1.0 + h_frac)
+        points_x = [confirm_px, close_px, invalid_px]
+        points_labels = [
+            f"Short Confirm<br>${confirm_px:.2f} (-{hurdle_pct:.1f}%)",
+            f"Current Price<br>${close_px:.2f}",
+            f"Short Stop / Invalid<br>${invalid_px:.2f} (+{hurdle_pct:.1f}%)",
+        ]
+        points_colors = ["#00ff41", "#ffffff", "#ff4b4b"]
+    elif dir_u == "BULLISH":
+        confirm_px = close_px * (1.0 + h_frac)
+        invalid_px = close_px * (1.0 - h_frac)
+        points_x = [invalid_px, close_px, confirm_px]
+        points_labels = [
+            f"Long Stop / Invalid<br>${invalid_px:.2f} (-{hurdle_pct:.1f}%)",
+            f"Current Price<br>${close_px:.2f}",
+            f"Long Confirm<br>${confirm_px:.2f} (+{hurdle_pct:.1f}%)",
+        ]
+        points_colors = ["#ff4b4b", "#ffffff", "#00ff41"]
+    else:
+        low_band = close_px * (1.0 - h_frac)
+        high_band = close_px * (1.0 + h_frac)
+        points_x = [low_band, close_px, high_band]
+        points_labels = [
+            f"Lower Vol Band<br>${low_band:.2f} (-{hurdle_pct:.1f}%)",
+            f"Current Price<br>${close_px:.2f}",
+            f"Upper Vol Band<br>${high_band:.2f} (+{hurdle_pct:.1f}%)",
+        ]
+        points_colors = ["#ffb000", "#ffffff", "#ffb000"]
 
     if target_px and target_px > 0:
         upside = ((target_px - close_px) / close_px) * 100.0
@@ -346,28 +595,32 @@ def _render_price_target_chart(
     high_bound = max(points_x) * 1.04
 
     fig = go.Figure()
-    fig.add_trace(go.Scatter(
-        x=[low_bound, high_bound],
-        y=[1, 1],
-        mode="lines",
-        line=dict(color="#444444", width=6),
-        hoverinfo="skip",
-        showlegend=False,
-    ))
-    fig.add_trace(go.Scatter(
-        x=points_x,
-        y=[1] * len(points_x),
-        mode="markers+text",
-        text=points_labels,
-        textposition=["bottom center", "top center", "bottom center", "top center"][:len(points_x)],
-        textfont=dict(color="#e0e0e0", size=11),
-        marker=dict(size=14, color=points_colors, line=dict(color="#111111", width=2)),
-        hovertemplate="%{text}<extra></extra>",
-        showlegend=False,
-    ))
+    fig.add_trace(
+        go.Scatter(
+            x=[low_bound, high_bound],
+            y=[1, 1],
+            mode="lines",
+            line=dict(color="#444444", width=6),
+            hoverinfo="skip",
+            showlegend=False,
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=points_x,
+            y=[1] * len(points_x),
+            mode="markers+text",
+            text=points_labels,
+            textposition=["bottom center", "top center", "bottom center", "top center"][: len(points_x)],
+            textfont=dict(color="#e0e0e0", size=11),
+            marker=dict(size=14, color=points_colors, line=dict(color="#111111", width=2)),
+            hovertemplate="%{text}<extra></extra>",
+            showlegend=False,
+        )
+    )
     fig.update_layout(
         title=dict(
-            text=f"📍 {ticker} Price Map: Vol-Scaled Hurdle (±{hurdle_pct:.1f}%) vs. Analyst Target",
+            text=f"📍 {ticker} Price Map ({dir_u}): Vol-Scaled Hurdle (±{hurdle_pct:.1f}%) vs. Analyst Target",
             font=dict(size=13, color="#cccccc"),
         ),
         height=165,
@@ -380,11 +633,36 @@ def _render_price_target_chart(
     st.plotly_chart(fig, use_container_width=True)
 
 
+def _synthesize_markdown_fallback(ticker: str, b: Dict[str, Any]) -> str:
+    """Synthesizes a clean Markdown briefing for Streamlit Cloud downloads when local .md is absent."""
+    sec = b.get("sections", {})
+    lines = [
+        f"# AQI Deterministic Research Briefing — {ticker}",
+        f"- **Generated (UTC):** {b.get('generated_at_utc', 'N/A')}",
+        f"- **Quant Direction:** {b.get('quant_direction', 'N/A')}",
+        f"- **Quantamental Alignment:** {b.get('quantamental_alignment', 'N/A')}",
+        f"- **Primary Catalyst:** {b.get('primary_catalyst', 'N/A')}",
+        "",
+        "## Material Developments",
+        str(sec.get("2_material_developments", "N/A")),
+        "",
+        "## Macroeconomic Intelligence",
+        str(sec.get("3_macroeconomic_intelligence", "N/A")),
+        "",
+        "## Financial Market Intelligence",
+        str(sec.get("4_financial_market_intelligence", "N/A")),
+        "",
+        "## Corporate Intelligence",
+        str(sec.get("5_corporate_intelligence", "N/A")),
+    ]
+    return "\n".join(lines)
+
+
 def _render_universe_intelligence_panel(briefings: Dict[str, Dict[str, Any]]) -> None:
     """Renders the 12-Ticker Cross-Sectional Universe Intelligence table and 20D RS vs SPY bar chart."""
     st.markdown("### 🌐 Universe Intelligence (12-Ticker Cross-Sectional Rank & Risk)")
     st.caption(
-        "Ranks all monitored tickers by 20-day return, compares relative strength vs. SPY, "
+        "Ranks monitored tickers by 20-day return, compares relative strength vs. SPY, "
         "and flags 60-day correlation clusters, short-squeeze convexity, and imminent earnings."
     )
 
@@ -418,39 +696,42 @@ def _render_universe_intelligence_panel(briefings: Dict[str, Dict[str, Any]]) ->
 
         clean_rels = ", ".join(r.replace("REL_", "") for r in rels) if rels else "—"
 
-        rows.append({
-            "_rank_sort": int(uv.get("rs_rank_20d")) if uv.get("rs_rank_20d") is not None else 999,
-            "Rank": f"#{uv['rs_rank_20d']}/{uv['universe_size']}" if uv.get("rs_rank_20d") else "—",
-            "Ticker": ticker,
-            "20D Ret %": pm.get("return_20d_pct"),
-            "20D RS vs SPY %": pm.get("rs_20d_vs_spy_pct"),
-            "60D Beta": pm.get("realized_beta_60d"),
-            "20D Vol %": pm.get("vol_20d_pct"),
-            "Top Peer (60D)": top_peer_str,
-            "Flags": " | ".join(flags) if flags else "Clear",
-            "Conf": f"{conf:.0%}",
-            "Red Flags": len(contras),
-            "Active Relationships": clean_rels,
-        })
+        rows.append(
+            {
+                "_rank_sort": int(uv.get("rs_rank_20d")) if uv.get("rs_rank_20d") is not None else 999,
+                "Rank": f"#{uv['rs_rank_20d']}/{uv['universe_size']}" if uv.get("rs_rank_20d") else "—",
+                "Ticker": ticker,
+                "20D Ret %": pm.get("return_20d_pct"),
+                "20D RS vs SPY %": pm.get("rs_20d_vs_spy_pct"),
+                "60D Beta": pm.get("realized_beta_60d"),
+                "20D Vol %": pm.get("vol_20d_pct"),
+                "Top Peer (60D)": top_peer_str,
+                "Flags": " | ".join(flags) if flags else "Clear",
+                "Conf": f"{conf:.0%}",
+                "Red Flags": len(contras),
+                "Active Relationships": clean_rels,
+            }
+        )
 
     if not rows:
         return
 
     df_univ = pd.DataFrame(rows).sort_values("_rank_sort", ascending=True).drop(columns=["_rank_sort"])
 
-    # Horizontal 20D Relative Strength vs SPY bar chart
     df_chart = df_univ.dropna(subset=["20D RS vs SPY %"]).sort_values("20D RS vs SPY %", ascending=True)
     if not df_chart.empty:
         colors = ["#00ff41" if v >= 0 else "#ff4b4b" for v in df_chart["20D RS vs SPY %"]]
-        fig_rs = go.Figure(go.Bar(
-            x=df_chart["20D RS vs SPY %"],
-            y=df_chart["Ticker"],
-            orientation="h",
-            marker_color=colors,
-            text=[f"{v:+.1f}%" for v in df_chart["20D RS vs SPY %"]],
-            textposition="outside",
-            hovertemplate="<b>%{y}</b><br>20D RS vs SPY: %{x:+.2f}%<extra></extra>",
-        ))
+        fig_rs = go.Figure(
+            go.Bar(
+                x=df_chart["20D RS vs SPY %"],
+                y=df_chart["Ticker"],
+                orientation="h",
+                marker_color=colors,
+                text=[f"{v:+.1f}%" for v in df_chart["20D RS vs SPY %"]],
+                textposition="outside",
+                hovertemplate="<b>%{y}</b><br>20D RS vs SPY: %{x:+.2f}%<extra></extra>",
+            )
+        )
         fig_rs.add_vline(x=0, line_dash="dash", line_color="#ffffff", line_width=1)
         fig_rs.update_layout(
             title=dict(text="20-Day Relative Strength vs. SPY (%)", font=dict(size=13, color="#cccccc")),
@@ -488,36 +769,52 @@ def render_research_intelligence_panel(
     """Renders the full Research Intelligence tab in AQI Mission Control."""
     st.subheader("📰 Research Intelligence & Universe Radar")
     st.caption(
-        "Cross-checks AI signals against SEC EDGAR filings, financial news, Wall Street targets, "
+        "Cross-checks V11.1 Quantum-PPO signals against SEC EDGAR filings, financial news, Wall Street targets, "
         "FRED macro spreads (VIX, 10Y-2Y, HY OAS), and 12-ticker cross-sectional universe correlation."
     )
 
     with st.expander("📖 How to Read Every Panel & Verify Accuracy (Plain-English Guide)", expanded=False):
-        st.markdown("""
+        st.markdown(
+            """
 #### 1. What Each Metric Means
-- **AI Signal (`BULLISH` / `BEARISH`):** What your Quantum-PPO / STGNN model wants to trade (`GO_LONG` vs. `GO_SHORT`) based on price/volume features.
+- **Quant Gate (`READY`, `PROBATION`, `QUARANTINED`):** Shows each model's live V11.1 Walk-Forward gate and active conviction threshold (`43%` standard READY, `42%–50%` Probationary, or Cash-Hold Quarantine).
+- **AI Signal (`BULLISH` / `BEARISH` / `NEUTRAL`):** What your Quantum-PPO / STGNN model wants to trade (`GO_LONG` vs. `GO_SHORT`) based on its active feature manifold.
 - **Real-World Fit (`ALIGNED` vs. `CONFLICTING`):**
   - **🟢 Aligned:** Company filings, revenue/margins, analyst targets, and macro regime support the AI's trade direction.
   - **🔴 Conflicting:** Real-world fundamentals, macro spreads, or headlines push against the AI's direction.
 - **20D RS vs. SPY & Universe Rank:** Measures excess return over the S&P 500 and ranks all 12 tickers (`#1` strongest to `#12` weakest) to isolate idiosyncratic strength from broad market beta.
 - **Vol-Scaled Hurdle (`±3% – ±15%`):** Hypothesis confirmation/falsification bands scale automatically to each stock's 20-day realized volatility instead of using a flat `±5%` threshold.
 
-#### 2. How You Can Be Certain the Output Is Valid
-- **Zero-LLM Deterministic Math:** Every figure comes directly from SEC EDGAR, FRED, Yahoo Finance, and Alpaca.
-- **Weekly Governance Gate (`audit_research_edge.py`):** Every Sunday at 5:00 PM AEST, resolved hypotheses are audited for confirmation rate and Brier calibration before research verdicts can graduate from Stage 1 Advisory to Stage 2 live execution.
-        """)
+#### 2. Governance & Audit Discipline
+- **Deterministic Pipeline:** Figures come directly from SEC EDGAR, FRED, Yahoo Finance, and Alpaca without LLM hallucination.
+- **Weekly Governance Gate (`audit_research_edge.py`):** Every Sunday at 5:00 PM AEST, resolved hypotheses are audited for confirmation rate (`>=55%`) and Brier calibration (`<=0.23`) across 30+ resolved hypotheses before graduating from Stage 1 Advisory to Stage 2 sizing.
+            """
+        )
 
-    briefings = _load_briefings(diligence_dir)
+    ticker_tuple = tuple(monitored_tickers) if monitored_tickers else None
+    briefings = _load_briefings(diligence_dir, monitored_tickers=ticker_tuple)
+    quant_state_map = _load_quant_gate_state(diligence_dir)
     edge_audit = _load_edge_audit(diligence_dir)
-    active_db = db_path if os.path.exists(db_path) else ("/tmp/aqi_intelligence.db" if os.path.exists("/tmp/aqi_intelligence.db") else "")
+    active_db = (
+        db_path
+        if (db_path and os.path.exists(db_path))
+        else ("/tmp/aqi_intelligence.db" if os.path.exists("/tmp/aqi_intelligence.db") else "")
+    )
     df_assess, df_hyps = _load_sqlite_memory(active_db)
 
     if not briefings:
         st.info(
             f"No deterministic briefings found in `{diligence_dir}` yet. "
-            "Briefings appear automatically as soon as `aqi_research` or the 7:30 AM cron runs."
+            "Briefings appear automatically once `aqi_research` processes signals or runs `--once`."
         )
         return
+
+    if monitored_tickers:
+        allowed_set = {t.upper() for t in monitored_tickers}
+        if not df_hyps.empty and "ticker" in df_hyps.columns:
+            df_hyps = df_hyps[df_hyps["ticker"].str.upper().isin(allowed_set)]
+        if not df_assess.empty and "ticker" in df_assess.columns:
+            df_assess = df_assess[df_assess["ticker"].str.upper().isin(allowed_set)]
 
     # --- 1. FLEET-WIDE SUMMARY KPIs ---
     total_tracked = len(monitored_tickers) if monitored_tickers else len(briefings)
@@ -562,7 +859,9 @@ def render_research_intelligence_panel(
     m1.metric(
         "FRED VIXCLS",
         f"{vix_val:.2f}" if vix_val is not None else "N/A",
-        f"{vix_chg:+.2f} d/d ({macro_snap.get('regime', 'N/A')})" if vix_chg is not None else macro_snap.get("regime", ""),
+        f"{vix_chg:+.2f} d/d ({macro_snap.get('regime', 'N/A')})"
+        if vix_chg is not None
+        else macro_snap.get("regime", ""),
         delta_color="inverse" if (vix_val is not None and float(vix_val) >= 25.0) else "off",
     )
 
@@ -615,6 +914,7 @@ def render_research_intelligence_panel(
     # --- 3. FLEET QUANTAMENTAL OVERVIEW TABLE ---
     st.markdown("### 🧭 Fleet Overview (At-a-Glance Verdict)")
     matrix_rows = []
+    gate_cache: Dict[str, Dict[str, Any]] = {}
     for ticker, b in briefings.items():
         sec = b.get("sections", {})
         conf_blk = sec.get("10_research_confidence", {})
@@ -623,18 +923,23 @@ def render_research_intelligence_panel(
         contras = sec.get("7_contradictory_evidence", [])
 
         ok_sources, tot_sources = _extract_feed_counts(b)
+        g_info = _resolve_ticker_gate_summary(ticker, b, quant_state_map)
+        gate_cache[ticker] = g_info
 
-        matrix_rows.append({
-            "Ticker": ticker,
-            "AI Signal": b.get("quant_direction", "N/A"),
-            "Real-World Fit": b.get("quantamental_alignment", "N/A"),
-            "Evidence Score": f"{float(conf_blk.get('overall_research_confidence', 0.0)):.0%}",
-            "Feeds Live": f"{ok_sources}/{tot_sources}",
-            "Red Flags": len(contras),
-            "Market Mood": macro_blk.get("regime", "NORMAL"),
-            "Main Story / Catalyst": b.get("primary_catalyst", ""),
-            "Updated (UTC)": b.get("generated_at_utc", ""),
-        })
+        matrix_rows.append(
+            {
+                "Ticker": ticker,
+                "Quant Gate": g_info["gate_label"],
+                "AI Signal": "HOLD (Quarantined)" if g_info["is_vetoed"] else b.get("quant_direction", "N/A"),
+                "Real-World Fit": b.get("quantamental_alignment", "N/A"),
+                "Evidence Score": f"{float(conf_blk.get('overall_research_confidence', 0.0)):.0%}",
+                "Feeds Live": f"{ok_sources}/{tot_sources}",
+                "Red Flags": len(contras),
+                "Market Mood": macro_blk.get("regime", "NORMAL"),
+                "Main Story / Catalyst": b.get("primary_catalyst", ""),
+                "Updated (UTC)": b.get("generated_at_utc", ""),
+            }
+        )
 
     df_matrix = pd.DataFrame(matrix_rows)
 
@@ -646,7 +951,21 @@ def render_research_intelligence_panel(
             return "color: #ff4b4b; font-weight: bold;"
         return "color: #ffb000; font-weight: bold;"
 
-    styled_matrix = df_matrix.style.map(_style_alignment, subset=["Real-World Fit"])
+    def _style_gate(val):
+        s = str(val).upper()
+        if s.startswith("READY"):
+            return "color: #00ff41; font-weight: bold;"
+        if s.startswith("PROBATION"):
+            return "color: #ffb000; font-weight: bold;"
+        if "QUARANTINED" in s or "DEGRADED" in s:
+            return "color: #9ca3af; font-weight: bold;"
+        return ""
+
+    styled_matrix = (
+        df_matrix.style
+        .map(_style_alignment, subset=["Real-World Fit"])
+        .map(_style_gate, subset=["Quant Gate"])
+    )
     st.dataframe(styled_matrix, use_container_width=True, hide_index=True)
 
     st.divider()
@@ -657,6 +976,7 @@ def render_research_intelligence_panel(
     selected_ticker = st.selectbox("Choose a Stock to Inspect", ticker_options, index=0)
 
     b = briefings[selected_ticker]
+    sel_gate = gate_cache.get(selected_ticker) or _resolve_ticker_gate_summary(selected_ticker, b, quant_state_map)
     sec = b.get("sections", {})
     conf_blk = sec.get("10_research_confidence", {})
     ev_reg = sec.get("12_evidence_register", {}) or {}
@@ -668,21 +988,25 @@ def render_research_intelligence_panel(
     priorities = sec.get("11_monitoring_priorities", [])
 
     # 4A. Plain-English Bottom Line Story Card
-    thesis = _build_plain_english_thesis(selected_ticker, b)
+    thesis = _build_plain_english_thesis(selected_ticker, b, gate_info=sel_gate)
     badge = _alignment_badge_html(b.get("quantamental_alignment", "N/A"))
     ok_src, tot_src = _extract_feed_counts(b)
+    intent_str = "HOLD (Quarantined)" if sel_gate.get("is_vetoed") else str(b.get("quant_direction", "NEUTRAL"))
 
     st.markdown(
         f"""
         <div style="background-color:#1e1e1e; border-left:6px solid {thesis['color']}; padding:18px; border-radius:8px; margin-bottom:14px;">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
                 <div>
-                    <strong style="font-size:1.4em; color:#ffffff;">{selected_ticker}</strong>
+                    <strong style="font-size:1.4em; color:#ffffff;">{html.escape(selected_ticker)}</strong>
                     &nbsp;&nbsp;{badge}
-                    <span style="color:#cccccc; margin-left:10px; font-size:0.92em;">AI Intent: <strong>{b.get('quant_direction')}</strong></span>
+                    <span style="color:#cccccc; margin-left:10px; font-size:0.92em;">
+                        AI Intent: <strong>{html.escape(intent_str)}</strong>
+                        &bull; Gate: <strong>{html.escape(sel_gate.get('gate_label', '—'))}</strong>
+                    </span>
                 </div>
                 <div style="color:#9e9e9e; font-size:0.85em;">
-                    Data Coverage: <strong>{ok_src}/{tot_src} Feeds Live</strong> &bull; {b.get('generated_at_utc')}
+                    Data Coverage: <strong>{ok_src}/{tot_src} Feeds Live</strong> &bull; {html.escape(str(b.get('generated_at_utc', '')))}
                 </div>
             </div>
             <div style="margin-top:12px; font-size:1.02em; font-weight:bold; color:{thesis['color']};">
@@ -703,11 +1027,12 @@ def render_research_intelligence_panel(
     close_px, _, target_px, _ = _extract_price_and_target(b)
     hurdle_pct = _compute_display_hurdle_pct(b)
     if close_px is not None and close_px > 0:
+        chart_dir = "NEUTRAL" if sel_gate.get("is_vetoed") else str(b.get("quant_direction", "NEUTRAL"))
         _render_price_target_chart(
             selected_ticker,
             close_px,
             target_px,
-            b.get("quant_direction", "BULLISH"),
+            chart_dir,
             hurdle_pct=hurdle_pct,
         )
 
@@ -746,7 +1071,7 @@ def render_research_intelligence_panel(
         else:
             st.info(
                 "**Standard Technical Tracking:** No unusual news or filing catalyst triggered a 7-day event bet. "
-                "The AI is trading pure price/volume patterns under standard stop-loss rules."
+                "The AI is trading price/volume structure under standard ATR & MFE Ratchet stop rules."
             )
 
     with play_r:
@@ -763,9 +1088,9 @@ def render_research_intelligence_panel(
             f"""
             <div style="background-color:#252526; padding:14px; border-radius:6px; margin-bottom:10px;">
                 <strong style="color:#569cd6;">🗞️ News &amp; SEC Filings</strong>
-                <p style="color:#cccccc; font-size:0.9em; margin:6px 0 12px 0;">{sec.get('2_material_developments', 'N/A')}</p>
+                <p style="color:#cccccc; font-size:0.9em; margin:6px 0 12px 0;">{html.escape(str(sec.get('2_material_developments', 'N/A')))}</p>
                 <strong style="color:#4ec9b0;">🌍 Broader Macro (VIX, Curve, Credit &amp; Cole Pulse)</strong>
-                <p style="color:#cccccc; font-size:0.9em; margin:6px 0 0 0;">{sec.get('3_macroeconomic_intelligence', 'N/A')}</p>
+                <p style="color:#cccccc; font-size:0.9em; margin:6px 0 0 0;">{html.escape(str(sec.get('3_macroeconomic_intelligence', 'N/A')))}</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -775,9 +1100,9 @@ def render_research_intelligence_panel(
             f"""
             <div style="background-color:#252526; padding:14px; border-radius:6px; margin-bottom:10px;">
                 <strong style="color:#dcdcaa;">📈 Price, Volatility, SPY RS &amp; Universe Peers</strong>
-                <p style="color:#cccccc; font-size:0.9em; margin:6px 0 12px 0;">{sec.get('4_financial_market_intelligence', 'N/A')}</p>
+                <p style="color:#cccccc; font-size:0.9em; margin:6px 0 12px 0;">{html.escape(str(sec.get('4_financial_market_intelligence', 'N/A')))}</p>
                 <strong style="color:#c586c0;">🏢 Company Health, Positioning &amp; Earnings</strong>
-                <p style="color:#cccccc; font-size:0.9em; margin:6px 0 0 0;">{sec.get('5_corporate_intelligence', 'N/A')}</p>
+                <p style="color:#cccccc; font-size:0.9em; margin:6px 0 0 0;">{html.escape(str(sec.get('5_corporate_intelligence', 'N/A')))}</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -808,17 +1133,19 @@ def render_research_intelligence_panel(
         events = ev_reg.get("events", [])
         if events:
             st.markdown("**Extracted Filings & Headlines**")
-            df_ev = pd.DataFrame([
-                {
-                    "Source": e.get("source"),
-                    "Date": e.get("publication_date"),
-                    "Type": e.get("epistemic_status"),
-                    "Impact": e.get("directional_impact"),
-                    "Conf": f"{float(e.get('extraction_confidence', 0.0)):.0%}",
-                    "Headline": e.get("headline"),
-                }
-                for e in events
-            ])
+            df_ev = pd.DataFrame(
+                [
+                    {
+                        "Source": e.get("source"),
+                        "Date": e.get("publication_date"),
+                        "Type": e.get("epistemic_status"),
+                        "Impact": e.get("directional_impact"),
+                        "Conf": f"{float(e.get('extraction_confidence', 0.0)):.0%}",
+                        "Headline": e.get("headline"),
+                    }
+                    for e in events
+                ]
+            )
             st.dataframe(df_ev, use_container_width=True, hide_index=True)
 
         raw_lims = qc_blk.get("limitations", []) + qc_blk.get("warnings", [])
@@ -845,8 +1172,9 @@ def render_research_intelligence_panel(
                 hyp_cols = [
                     c for c in [
                         "ticker", "created_at_utc", "expected_direction", "baseline_price",
-                        "hurdle_pct", "confidence", "status", "resolution_note", "description"
-                    ] if c in df_hyps.columns
+                        "hurdle_pct", "confidence", "status", "resolution_note", "description",
+                    ]
+                    if c in df_hyps.columns
                 ]
                 st.dataframe(df_hyps[hyp_cols], use_container_width=True, hide_index=True)
             else:
@@ -857,30 +1185,34 @@ def render_research_intelligence_panel(
                 if not t_hist.empty:
                     st.markdown(f"**Historical Assessment Snapshots ({selected_ticker})**")
                     st.dataframe(
-                        t_hist[[
-                            "assessed_at_utc", "quant_direction", "quantamental_alignment",
-                            "overall_confidence", "contradiction_count", "macro_regime", "latest_close"
-                        ]],
+                        t_hist[
+                            [
+                                "assessed_at_utc", "quant_direction", "quantamental_alignment",
+                                "overall_confidence", "contradiction_count", "macro_regime", "latest_close",
+                            ]
+                        ],
                         use_container_width=True,
                         hide_index=True,
                     )
         else:
-            st.caption("☁️ Cloud Mode: Showing active predictions across all synced briefings (full history resides on VPS).")
+            st.caption("☁️ Cloud Mode: Showing active predictions across synced briefings (full SQLite history resides on VPS).")
 
             all_cloud_hyps = []
             for t_sym, b_item in briefings.items():
                 b_sec = b_item.get("sections", {})
                 for h in b_sec.get("6_emerging_risks_and_hypotheses", []):
-                    all_cloud_hyps.append({
-                        "Ticker": t_sym,
-                        "Created (UTC)": b_item.get("generated_at_utc", "N/A"),
-                        "Expires": h.get("expires_at_utc", h.get("horizon", "7d")),
-                        "Direction": h.get("expected_direction", "N/A"),
-                        "Hurdle": f"±{h.get('hurdle_pct', 5.0):.1f}%",
-                        "Confidence": f"{float(h.get('confidence', 0.0)):.0%}",
-                        "Status": h.get("status", "OPEN"),
-                        "Prediction": h.get("description", ""),
-                    })
+                    all_cloud_hyps.append(
+                        {
+                            "Ticker": t_sym,
+                            "Created (UTC)": b_item.get("generated_at_utc", "N/A"),
+                            "Expires": h.get("expires_at_utc", h.get("horizon", "7d")),
+                            "Direction": h.get("expected_direction", "N/A"),
+                            "Hurdle": f"±{h.get('hurdle_pct', 5.0):.1f}%",
+                            "Confidence": f"{float(h.get('confidence', 0.0)):.0%}",
+                            "Status": h.get("status", "OPEN"),
+                            "Prediction": h.get("description", ""),
+                        }
+                    )
 
             if all_cloud_hyps:
                 st.markdown("**Active 7-Day Predictions (All Synced Stocks)**")
@@ -888,21 +1220,26 @@ def render_research_intelligence_panel(
             else:
                 st.caption("No active 7-day event predictions across the fleet in the current cycle.")
 
-    # Export / Download Controls
+    # Export / Download Controls (Works on both Local VPS & Streamlit Cloud)
     st.markdown("#### 📥 Export Briefing Artifacts")
     d1, d2, d3 = st.columns(3)
-    md_path = os.path.join(diligence_dir, f"{selected_ticker}_briefing.md")
-    html_path = os.path.join(diligence_dir, f"{selected_ticker}_diligence.html")
+    md_path = os.path.join(diligence_dir, f"{selected_ticker}_briefing.md") if diligence_dir else ""
+    html_path = os.path.join(diligence_dir, f"{selected_ticker}_diligence.html") if diligence_dir else ""
 
-    if os.path.exists(md_path):
+    if md_path and os.path.exists(md_path):
         with open(md_path, "r", encoding="utf-8") as f:
-            d1.download_button(
-                f"📄 Download {selected_ticker} Markdown",
-                f.read(),
-                file_name=f"{selected_ticker}_briefing.md",
-                mime="text/markdown",
-            )
-    if os.path.exists(html_path):
+            md_content = f.read()
+    else:
+        md_content = _synthesize_markdown_fallback(selected_ticker, b)
+
+    d1.download_button(
+        f"📄 Download {selected_ticker} Markdown",
+        md_content,
+        file_name=f"{selected_ticker}_briefing.md",
+        mime="text/markdown",
+    )
+
+    if html_path and os.path.exists(html_path):
         with open(html_path, "r", encoding="utf-8") as f:
             d2.download_button(
                 f"🌐 Download {selected_ticker} HTML",
