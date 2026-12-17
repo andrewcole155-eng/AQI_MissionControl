@@ -288,16 +288,11 @@ def check_pipeline_freshness(inference_state=None):
                 "msg": f"🚨 **DEAD-MAN'S SWITCH — STALE INFERENCE ({age_h:.1f}h > {max_allowed_h:.0f}h limit):** Latest signal from {sig_source} is dated `{newest_sig_dt.strftime('%Y-%m-%d %H:%M UTC')}`. Check `22:10 AEST` daily inference run."
             })
 
-    # 4. Check Cole Pulse Macro Telemetry freshness
-    macro_candidates = [
-        os.path.join(ROOT_DIR, 'Informational_Analysis', 'aqi_macro_telemetry.json'),
-        os.path.join(OBSERVATIONS_DIR, 'aqi_macro_telemetry.json'),
-    ]
-    macro_path = next((p for p in macro_candidates if os.path.exists(p)), None)
-    if macro_path:
+    # 4. Check Cole Pulse Macro Telemetry (Distinguishes Data-Quality Failures vs. Genuine Macro Stress)
+    macro_tel = load_cole_pulse_telemetry()
+    if macro_tel:
         try:
-            with open(macro_path, 'r') as mf:
-                m_ts = json.load(mf).get("timestamp_utc")
+            m_ts = macro_tel.get("timestamp_utc")
             if m_ts:
                 m_age_d = (now_utc - pd.to_datetime(m_ts, utc=True).to_pydatetime()).total_seconds() / 86400.0
                 if m_age_d > 14.0:
@@ -305,10 +300,196 @@ def check_pipeline_freshness(inference_state=None):
                         "level": "warning",
                         "msg": f"⚠️ **MACRO TELEMETRY AGING ({m_age_d:.1f}d old):** `aqi_macro_telemetry.json` has not refreshed in over 14 days. Verify `0_ColePulse_Briefing.py` schedule."
                     })
+
+            sys_health = macro_tel.get("system_health") or {}
+            sys_status = str(sys_health.get("status", "HEALTHY")).upper()
+            data_qual = str(macro_tel.get("data_quality", "FULL")).upper()
+            dq_score = macro_tel.get("data_quality_score", 100.0)
+            stale_flags = macro_tel.get("data_staleness_flags") or []
+
+            if sys_status == "DEGRADED" or data_qual == "DEGRADED":
+                stale_preview = f" Stale/Missing: `{', '.join(stale_flags[:5])}`." if stale_flags else ""
+                alerts.append({
+                    "level": "error",
+                    "msg": (
+                        f"🚨 **COLE PULSE DATA-QUALITY FAILURE (`{sys_status}` / `{data_qual}` — Score {dq_score}/100):** "
+                        f"Upstream macro feed degraded (NOT genuine economic deterioration). `MACRO_GUARD` ceiling is auto-bypassed to `1.00x`.{stale_preview}"
+                    )
+                })
         except Exception:
             pass
 
     return alerts
+
+
+@st.cache_data(ttl=60)
+def load_cole_pulse_telemetry():
+    """Loads Schema v2.1.0 (or legacy v1.x) Cole Pulse telemetry from shared observations or host paths."""
+    macro_candidates = [
+        os.path.join(OBSERVATIONS_DIR, 'aqi_macro_telemetry.json'),
+        os.path.join(ROOT_DIR, 'Informational_Analysis', 'aqi_macro_telemetry.json'),
+        '/home/andrew/.ssh/Trading/Informational_Analysis/aqi_macro_telemetry.json',
+    ]
+    macro_path = next((p for p in macro_candidates if os.path.exists(p)), None)
+    if not macro_path:
+        return {}
+    try:
+        with open(macro_path, 'r', encoding='utf-8') as mf:
+            data = json.load(mf)
+        if isinstance(data, dict):
+            data["_resolved_path"] = macro_path
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def render_cole_pulse_macro_panel(macro_tel: dict):
+    """
+    Renders Cole Pulse Schema v2.1.0 institutional posture, active MACRO_GUARD sizing ceiling,
+    4-quadrant conviction scores, multi-horizon recession risk, 6-stage transmission, and data-quality audit.
+    """
+    if not macro_tel:
+        st.caption("ℹ️ Cole Pulse telemetry (`aqi_macro_telemetry.json`) not found on this host/container.")
+        return
+
+    schema_ver = macro_tel.get("telemetry_schema_version", "1.x")
+    ts_utc = macro_tel.get("timestamp_utc", "Unknown")
+    sys_health = macro_tel.get("system_health") or {}
+    sys_status = str(sys_health.get("status", "HEALTHY")).upper()
+    data_qual = str(macro_tel.get("data_quality", "FULL")).upper()
+    dq_score = float(macro_tel.get("data_quality_score", 100.0) or 100.0)
+    is_data_degraded = (sys_status == "DEGRADED" or data_qual == "DEGRADED")
+
+    reg = macro_tel.get("regime_classification") or {}
+    cs = macro_tel.get("core_scores") or {}
+    qd = macro_tel.get("quant_trading_directives") or {}
+    r_reason = macro_tel.get("risk_directive_reasoning") or qd.get("risk_directive_reasoning") or {}
+    trans = macro_tel.get("transmission_pathway") or {}
+
+    primary_reg = reg.get("primary", "UNKNOWN")
+    reg_conv = float(macro_tel.get("regime_conviction", reg.get("primary_conf", 50.0)) or 50.0)
+    sec_reg = reg.get("secondary", "N/A")
+    sec_conv = float(reg.get("secondary_conf", 0.0) or 0.0)
+    trans_state = str(macro_tel.get("regime_transition_state", reg.get("transition_state", "MAINTAINING_REGIME"))).replace("_", " ")
+
+    directive_tier = str(qd.get("directive_tier", "NORMAL")).upper()
+    macro_mult = float(qd.get("risk_budget_multiplier", 1.0) or 1.0)
+    atr_mult = float(qd.get("atr_stop_tightening_factor", 1.0) or 1.0)
+    eff_dollar_risk = float(qd.get("effective_dollar_stop_risk_multiplier", round(macro_mult * atr_mult, 3)))
+    conv_offset = float(qd.get("conviction_threshold_offset", 0.0) or 0.0)
+
+    r_0_3 = float(cs.get("near_term_0_3m_recession_risk", 0.0) or 0.0)
+    r_3_6 = float(cs.get("intermediate_3_6m_recession_risk", (r_0_3 + float(cs.get("forward_6_12m_recession_risk", 0.0) or 0.0)) * 0.5))
+    r_6_12 = float(cs.get("forward_6_12m_recession_risk", 0.0) or 0.0)
+    r_comp = float(cs.get("multi_factor_recession_risk", 0.0) or 0.0)
+    indep_score = float(macro_tel.get("signal_independence_score", 100.0) or 100.0)
+
+    guard_active = (not is_data_degraded) and (macro_mult < 0.75 or conv_offset > 0.0)
+    if is_data_degraded:
+        st.error(
+            f"🚨 **Cole Pulse v{schema_ver} — DATA PIPELINE DEGRADED (`{sys_status}` / `{data_qual}`, Score {dq_score:.1f}/100):** "
+            f"`MACRO_GUARD` auto-bypassed to `1.00x` so stale/missing series cannot trigger false defensive throttling."
+        )
+    elif guard_active:
+        st.warning(
+            f"🛡️ **Cole Pulse v{schema_ver} MACRO_GUARD ACTIVE (`{directive_tier}`):** Capping live bot sizing at **`{macro_mult:.2f}x`** "
+            f"(Cole Pulse Effective Dollar Risk: `{eff_dollar_risk:.3f}x` @ `{atr_mult:.2f}x` ATR | Conv Offset: `+{conv_offset*100:.1f}%`) — "
+            f"*{cs.get('equity_regime', 'VOLATILITY STRESS')}* | Contagion: `{cs.get('credit_contagion_active', False)}`"
+        )
+    else:
+        st.success(
+            f"🟢 **Cole Pulse v{schema_ver} MACRO_GUARD PASSIVE (`{directive_tier}` — `{macro_mult:.2f}x` >= `0.75x` Trigger):** "
+            f"No macro sizing cap applied | Data Quality: `{dq_score:.1f}/100 ({data_qual})`"
+        )
+
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Primary Macro Regime", primary_reg, f"Conviction: {reg_conv:.1f}/100 ({trans_state})", delta_color="off")
+    m2.metric("Secondary Quadrant", sec_reg, f"Conviction: {sec_conv:.1f}/100", delta_color="off")
+    m3.metric(
+        "Macro Sizing Ceiling",
+        f"{macro_mult:.2f}x ({directive_tier})",
+        f"Eff Dollar Risk: {eff_dollar_risk:.3f}x",
+        delta_color="inverse" if guard_active else "normal",
+    )
+    m4.metric(
+        "Recession Risk Curve",
+        f"{r_comp:.1f} / 100",
+        f"0-3M: {r_0_3:.1f} → 3-6M: {r_3_6:.1f} → 6-12M: {r_6_12:.1f}",
+        delta_color="inverse" if r_comp >= 35.0 else "normal",
+    )
+    m5.metric(
+        "Data Quality & Indep.",
+        f"{dq_score:.1f}% ({data_qual})",
+        f"Signal Indep: {indep_score:.1f}% | {str(ts_utc)[:10]}",
+        delta_color="inverse" if is_data_degraded else "off",
+    )
+
+    with st.expander(f"🌐 Cole Pulse v{schema_ver} — 4-Quadrant Conviction, 6-Stage Transmission & Real-vs-Nominal Audit", expanded=False):
+        c_left, c_right = st.columns([1.15, 1.85])
+
+        with c_left:
+            quad_scores = reg.get("conviction_scores") or reg.get("probabilities") or {}
+            quad_deltas = reg.get("deltas_3m") or {}
+            if quad_scores:
+                q_rows = [
+                    {
+                        "Quadrant": k.replace("_", " "),
+                        "Conviction": float(v),
+                        "Label": f"{float(v):.1f} ({float(quad_deltas.get(k, 0.0)):+.1f} 3M)",
+                    }
+                    for k, v in sorted(quad_scores.items(), key=lambda x: x[1], reverse=True)
+                ]
+                df_q = pd.DataFrame(q_rows)
+                fig_q = px.bar(
+                    df_q, x="Conviction", y="Quadrant", orientation="h", text="Label",
+                    range_x=[0, 105], color="Conviction",
+                    color_continuous_scale=["#2d3748", "#ffb000", "#00ff41"],
+                )
+                fig_q.update_traces(textposition="outside", textfont_size=11)
+                fig_q.update_layout(
+                    title="4-Quadrant Conviction Scores (0–100, Uncalibrated)",
+                    height=220, margin=dict(l=0, r=40, t=35, b=0),
+                    paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                    font=dict(color="#cccccc", size=11), coloraxis_showscale=False,
+                    xaxis=dict(showgrid=True, gridcolor="#333", title=None),
+                    yaxis=dict(autorange="reversed", title=None),
+                )
+                st.plotly_chart(fig_q, width="stretch")
+
+            st.caption(
+                f"**Real vs. Nominal Separation:** Real Activity **`{cs.get('real_economic_activity_index', 'N/A')}/100`** "
+                f"(*{cs.get('growth_regime', '')}*) | Physical Freight **`{cs.get('freight_supply_score', 'N/A')}`** vs. "
+                f"Nominal Freight Cost **`{cs.get('nominal_freight_cost_pressure_score', 'N/A')}`** | "
+                f"Curve: *{cs.get('curve_regime', 'N/A')}*"
+            )
+            if r_reason.get("governing_evidence"):
+                st.caption(f"**Directive Evidence:** {r_reason['governing_evidence']}")
+
+        with c_right:
+            stages = (trans.get("stages") or {})
+            if stages:
+                t_rows = [
+                    {
+                        "Stage": st_obj.get("stage", k),
+                        "Score": f"{float(st_obj.get('score', 0.0)):.1f}",
+                        "Status": str(st_obj.get("state", "")).replace("_", " "),
+                        "Key Empirical Readings": st_obj.get("evidence", ""),
+                    }
+                    for k, st_obj in stages.items()
+                ]
+                st.markdown("**⛓️ 6-Stage Monetary-to-Consumption Transmission Chain**")
+                st.dataframe(pd.DataFrame(t_rows), width="stretch", hide_index=True)
+
+            sync_audit = sys_health.get("synchronization_audit") or {}
+            stale_list = macro_tel.get("data_staleness_flags") or sync_audit.get("stale_or_missing_series") or []
+            periods_map = sync_audit.get("key_series_reporting_periods") or {}
+            periods_str = ", ".join(f"{k}: {v}" for k, v in periods_map.items()) if periods_map else "Aligned"
+            st.caption(
+                f"**🔬 Phase 14 Data Synchronization Audit:** Reporting Windows: `{periods_str}` | "
+                f"Stale/Missing Flags ({len(stale_list)}): `{', '.join(stale_list[:8]) if stale_list else 'None'}`"
+            )
+
 
 # --- TIMESCALEDB FAST TELEMETRY ADAPTER ---
 @st.cache_data(ttl=30)
@@ -3042,6 +3223,8 @@ with tab1:
         else: st.warning("NEUTRAL")
 
     st.markdown("#### 📅 Tactical Macro Briefing & System Posture")
+    macro_telemetry_live = load_cole_pulse_telemetry()
+    render_cole_pulse_macro_panel(macro_telemetry_live)
     
     import xml.etree.ElementTree as ET
     @st.cache_data(ttl=3600)
@@ -3431,7 +3614,13 @@ with tab1:
             fig_alloc.add_annotation(text=f"Total Eq<br>${equity_val:,.0f}", x=0.5, y=0.5, font_size=14, showarrow=False)
             st.plotly_chart(fig_alloc, width='stretch')
             
-            st.caption(f"🤖 **Bot Pre-Auth:** Estimated next trade size is **~${(equity_val / len(monitored_tickers) if len(monitored_tickers) > 0 else 0.0):,.2f}** per signal.")
+            _m_sys = str((macro_telemetry_live.get("system_health") or {}).get("status", "HEALTHY")).upper()
+            _m_dq = str(macro_telemetry_live.get("data_quality", "FULL")).upper()
+            _m_degraded = (_m_sys == "DEGRADED" or _m_dq == "DEGRADED")
+            active_macro_mult = float((macro_telemetry_live.get("quant_trading_directives") or {}).get("risk_budget_multiplier", 1.0) or 1.0)
+            eff_preauth_mult = active_macro_mult if (not _m_degraded and active_macro_mult < 0.75) else 1.0
+            macro_note = f" (capped by {active_macro_mult:.2f}x Cole Pulse Macro Ceiling)" if eff_preauth_mult < 1.0 else ""
+            st.caption(f"🤖 **Bot Pre-Auth:** Estimated next baseline slot size is **~${(equity_val / len(monitored_tickers) if len(monitored_tickers) > 0 else 0.0) * eff_preauth_mult:,.2f}** per signal{macro_note}.")
             
             sector_data = {}
             for p in positions:
