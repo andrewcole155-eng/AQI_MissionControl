@@ -14,17 +14,17 @@ import streamlit as st
 
 REDIS_GA_GATES_KEY = "aqi:control:ga_gates"
 
-# --- Canonical Search Bounds & Static Defaults (Synced 1:1 with ga_risk_evolver.py & Mission_Control.py) ---
+# --- Canonical Search Bounds & Static Defaults (Synced 1:1 with ga_risk_evolver.py & ALPACA_Trading_Bot_REAL_V11.py) ---
 GA_GENE_BOUNDS = {
     "RATCHET_TIER1_MFE_R":          (0.45,  0.90),
     "CORE_RUNNER_TRIGGER_R":        (0.95,  1.50),
     "RATCHET_TIER3_TRAIL_OFFSET_R": (0.20,  0.55),
     "STAGNATION_DAYS":              (4,     10),
-    "DEGRADED_HIGH_VOL_CONF_GATE":  (0.50,  0.62),
+    "DEGRADED_HIGH_VOL_CONF_GATE":  (0.50,  0.53),  # Aligned with live <= 0.53 clamp
     "OPPOSITE_SIGNAL_EXIT_CONF":    (0.45,  0.70),
     "KELLY_MULT_MAX":               (1.10,  1.35),
-    "LONG_CONF_GATE":               (0.43,  0.62),
-    "BEAR_LONG_CONF_GATE":          (0.43,  0.80),
+    "LONG_CONF_GATE":               (0.43,  0.45),  # Aligned with live <= 0.45 clamp
+    "BEAR_LONG_CONF_GATE":          (0.43,  0.50),  # Aligned with live <= 0.50 clamp
     "LONG_CAPITAL_WEIGHT":          (0.55,  1.00),
     "CFC_TRAIL_GAIN":               (0.00,  0.25),
     "CFC_TAU_SCALE":                (0.25,  2.50),
@@ -89,19 +89,38 @@ def _get_gspread_client() -> gspread.Client:
 
     raise RuntimeError("No Google credentials found in st.secrets['gcp_service_account'] or config/google_creds.json.")
 
+def _clamp_genes_to_live_bounds(genes: Dict[str, Any]) -> Dict[str, Any]:
+    """Clamps candidate/incumbent genes to live V11.1 execution bounds before writing to control plane."""
+    if not isinstance(genes, dict):
+        return {}
+    cleaned = dict(genes)
+    for k, (lo, hi) in GA_GENE_BOUNDS.items():
+        if k in cleaned and cleaned[k] is not None:
+            val = float(np.clip(float(cleaned[k]), lo, hi))
+            cleaned[k] = int(round(val)) if k == "STAGNATION_DAYS" else round(val, 3)
+    if "LONG_CONF_GATE" in cleaned and "BEAR_LONG_CONF_GATE" in cleaned:
+        cleaned["BEAR_LONG_CONF_GATE"] = max(cleaned["LONG_CONF_GATE"], cleaned["BEAR_LONG_CONF_GATE"])
+    if "CORE_RUNNER_TRIGGER_R" in cleaned:
+        cleaned["RATCHET_TIER2_MFE_R"] = cleaned["CORE_RUNNER_TRIGGER_R"]
+    return cleaned
+
 
 def _sync_active_gates_local_and_redis(
     promoted_payload: Optional[Dict[str, Any]],
     active_path: Optional[str] = None,
 ) -> None:
-    """Non-fatally mirrors promoted/rolled-back GA gates to Redis and local disk when running on VPS."""
+    """Non-fatally mirrors promoted/rolled-back GA gates to Redis (15m TTL) and local disk when running on VPS."""
+    if promoted_payload and isinstance(promoted_payload.get("candidate_genes"), dict):
+        promoted_payload["candidate_genes"] = _clamp_genes_to_live_bounds(promoted_payload["candidate_genes"])
+
     try:
         import redis
 
         r_host = os.environ.get("REDIS_HOST", "aqi-redis")
         r_client = redis.Redis(host=r_host, port=6379, db=0, decode_responses=True, socket_connect_timeout=1.5)
         if promoted_payload:
-            r_client.set(REDIS_GA_GATES_KEY, json.dumps(promoted_payload))
+            # 900s TTL matches SHEETS_CONTROL_TTL_SECONDS so remote Cloud rollbacks never stay stale in VPS Redis
+            r_client.set(REDIS_GA_GATES_KEY, json.dumps(promoted_payload), ex=900)
         else:
             r_client.delete(REDIS_GA_GATES_KEY)
     except Exception:
@@ -253,6 +272,7 @@ def submit_governance_decision(
 
         if decision == "PROMOTED":
             promoted_payload = json.loads(json.dumps(candidate_payload))
+            promoted_payload["candidate_genes"] = _clamp_genes_to_live_bounds(promoted_payload.get("candidate_genes", {}))
             promoted_payload["promoted_at_utc"] = now_iso
             promoted_payload["promoted_via"] = "Mission_Control_Governance"
             promoted_payload["promoted_by"] = reviewer
@@ -847,12 +867,18 @@ def render_ga_governance_panel(candidate_path, active_path):
     oos_curves = (ga_candidate or {}).get("oos_curves", {})
 
     with g_tab1:
+        inc_st = oos.get("incumbent_stats", b_st)
+        ref_st = inc_st if has_inc else b_st
+        ref_fit = float(oos.get("incumbent_fitness", oos.get("baseline_fitness", 0.0))) if has_inc else float(oos.get("baseline_fitness", 0.0))
+        ref_roll = float(oos.get("incumbent_rolling_fitness", oos.get("baseline_rolling_fitness", 0.0))) if has_inc else float(oos.get("baseline_rolling_fitness", 0.0))
+        ref_tag = "vs Inc" if has_inc else "vs Base"
+
         m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("OOS Fitness", f"{oos.get('evolved_fitness', 0.0):.3f}", f"{oos.get('evolved_fitness', 0.0) - oos.get('baseline_fitness', 0.0):+.3f} vs Base")
-        m2.metric("OOS Sortino", f"{e_st.get('sortino', 0.0):.3f}", f"{e_st.get('sortino', 0.0) - b_st.get('sortino', 0.0):+.3f} vs Base")
-        m3.metric("OOS Max Drawdown", f"{e_st.get('max_dd', 0.0):.2%}", f"{(e_st.get('max_dd', 0.0) - b_st.get('max_dd', 0.0)) * 100:+.2f}% vs Base")
+        m1.metric("OOS Fitness", f"{oos.get('evolved_fitness', 0.0):.3f}", f"{oos.get('evolved_fitness', 0.0) - ref_fit:+.3f} {ref_tag}")
+        m2.metric("OOS Sortino", f"{e_st.get('sortino', 0.0):.3f}", f"{e_st.get('sortino', 0.0) - ref_st.get('sortino', 0.0):+.3f} {ref_tag}")
+        m3.metric("OOS Max Drawdown", f"{e_st.get('max_dd', 0.0):.2%}", f"{(e_st.get('max_dd', 0.0) - ref_st.get('max_dd', 0.0)) * 100:+.2f}% {ref_tag}")
         m4.metric("Profit Factor", f"{e_st.get('profit_factor', 0.0):.2f}", f"Win Rate: {e_st.get('win_rate', 0.0):.0%}", delta_color="off")
-        m5.metric("Rolling OOS Fit", f"{oos.get('evolved_rolling_fitness', 0.0):.3f}", f"{oos.get('evolved_rolling_fitness', 0.0) - oos.get('baseline_rolling_fitness', 0.0):+.3f} vs Base")
+        m5.metric("Rolling OOS Fit", f"{oos.get('evolved_rolling_fitness', 0.0):.3f}", f"{oos.get('evolved_rolling_fitness', 0.0) - ref_roll:+.3f} {ref_tag}")
 
         c_cmp1, c_cmp2 = st.columns([1.2, 1.3])
         with c_cmp1:
