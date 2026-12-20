@@ -98,6 +98,9 @@ def _clamp_genes_to_live_bounds(genes: Dict[str, Any]) -> Dict[str, Any]:
         if k in cleaned and cleaned[k] is not None:
             val = float(np.clip(float(cleaned[k]), lo, hi))
             cleaned[k] = int(round(val)) if k == "STAGNATION_DAYS" else round(val, 3)
+    if "RATCHET_TIER1_MFE_R" in cleaned and "CORE_RUNNER_TRIGGER_R" in cleaned:
+        min_core = round(min(GA_GENE_BOUNDS["CORE_RUNNER_TRIGGER_R"][1], cleaned["RATCHET_TIER1_MFE_R"] + 0.15), 3)
+        cleaned["CORE_RUNNER_TRIGGER_R"] = max(cleaned["CORE_RUNNER_TRIGGER_R"], min_core)
     if "LONG_CONF_GATE" in cleaned and "BEAR_LONG_CONF_GATE" in cleaned:
         cleaned["BEAR_LONG_CONF_GATE"] = max(cleaned["LONG_CONF_GATE"], cleaned["BEAR_LONG_CONF_GATE"])
     if "CORE_RUNNER_TRIGGER_R" in cleaned:
@@ -116,13 +119,17 @@ def _sync_active_gates_local_and_redis(
     try:
         import redis
 
-        r_host = os.environ.get("REDIS_HOST", "aqi-redis")
-        r_client = redis.Redis(host=r_host, port=6379, db=0, decode_responses=True, socket_connect_timeout=1.5)
-        if promoted_payload:
-            # 900s TTL matches SHEETS_CONTROL_TTL_SECONDS so remote Cloud rollbacks never stay stale in VPS Redis
-            r_client.set(REDIS_GA_GATES_KEY, json.dumps(promoted_payload), ex=900)
-        else:
-            r_client.delete(REDIS_GA_GATES_KEY)
+        for r_host in dict.fromkeys([os.environ.get("REDIS_HOST", "aqi-redis"), "127.0.0.1"]):
+            try:
+                r_client = redis.Redis(host=r_host, port=6379, db=0, decode_responses=True, socket_connect_timeout=1.5)
+                if promoted_payload:
+                    r_client.set(REDIS_GA_GATES_KEY, json.dumps(promoted_payload), ex=900)
+                else:
+                    # Explicit empty-gene sentinel triggers immediate next-cycle rollback in Trading Agent
+                    r_client.set(REDIS_GA_GATES_KEY, '{"candidate_genes": {}}', ex=900)
+                break
+            except Exception:
+                continue
     except Exception:
         pass
 
@@ -794,7 +801,10 @@ def render_ga_governance_panel(candidate_path, active_path):
 
     active_genes = ga_active.get("candidate_genes", {}) if ga_active else {}
     cand_genes = ga_candidate.get("candidate_genes", {}) if ga_candidate else {}
-    is_synced = bool(ga_candidate and ga_active and active_genes == cand_genes)
+    is_synced = bool(
+        ga_candidate and ga_active
+        and _clamp_genes_to_live_bounds(active_genes) == _clamp_genes_to_live_bounds(cand_genes)
+    )
     cand_id = ga_candidate.get("candidate_id", f"GA-{ga_candidate.get('generated_at_utc', 'N/A')[:10]}") if ga_candidate else "ACTIVE-ONLY"
 
     eval_res = evaluate_criteria_and_explainability(ga_candidate or ga_active, ga_active)
@@ -860,11 +870,12 @@ def render_ga_governance_panel(candidate_path, active_path):
         "⚠️ Risk, Failure & Return Distribution",
     ])
 
-    oos = (ga_candidate or ga_active).get("oos_comparison", {})
+    src_payload = ga_candidate or ga_active or {}
+    oos = src_payload.get("oos_comparison", {})
     b_st = oos.get("baseline_stats", {})
     e_st = oos.get("evolved_stats", {})
-    has_inc = bool((ga_candidate or {}).get("has_active_incumbent", False))
-    oos_curves = (ga_candidate or {}).get("oos_curves", {})
+    has_inc = bool(src_payload.get("has_active_incumbent", False))
+    oos_curves = src_payload.get("oos_curves", {})
 
     with g_tab1:
         inc_st = oos.get("incumbent_stats", b_st)
@@ -906,10 +917,10 @@ def render_ga_governance_panel(candidate_path, active_path):
         st.dataframe(pd.DataFrame(gene_rows), width="stretch", hide_index=True)
 
     with g_tab2:
-        train = (ga_candidate or {}).get("train_comparison", {})
-        r_folds = (ga_candidate or {}).get("rolling_folds", {})
-        sens = (ga_candidate or {}).get("parameter_sensitivity", {})
-        evo_tel = (ga_candidate or {}).get("evolution_telemetry", {})
+        train = src_payload.get("train_comparison", {})
+        r_folds = src_payload.get("rolling_folds", {})
+        sens = src_payload.get("parameter_sensitivity", {})
+        evo_tel = src_payload.get("evolution_telemetry", {})
 
         rc1, rc2, rc3 = st.columns(3)
         if train:
@@ -943,7 +954,7 @@ def render_ga_governance_panel(candidate_path, active_path):
 
         dd_dur_e = e_st.get("max_dd_duration_days", e_st.get("max_dd_duration_trades", 0))
         dd_unit = "d" if "max_dd_duration_days" in e_st else "tr"
-        boot = (ga_candidate or {}).get("bootstrap_and_mc", {})
+        boot = src_payload.get("bootstrap_and_mc", {})
 
         rk1, rk2, rk3, rk4, rk5 = st.columns(5)
         rk1.metric("MC DD95 / Peak Heat", f"{boot.get('mc_dd_95', 0.0):.2%}", f"Heat: {e_st.get('peak_heat_pct', 0.0):.1%} | MaxLoss: {e_st.get('max_consecutive_losses', 0)}", delta_color="off")
