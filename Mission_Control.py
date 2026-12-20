@@ -896,18 +896,61 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
 
     active_universe = set(load_global_config().get("asset_index_map", {}).keys())
 
+    raw_sig = bot_state.get("signals") if isinstance(bot_state.get("signals"), dict) else {}
+    raw_tkr = bot_state.get("tickers") if isinstance(bot_state.get("tickers"), dict) else {}
+    merged_signals = {}
+    for src in (raw_sig, raw_tkr):
+        for k, v in src.items():
+            if isinstance(v, dict):
+                sym_u = str(k).strip().upper()
+                if not active_universe or sym_u in active_universe:
+                    merged_signals.setdefault(sym_u, {}).update(v)
+
+    # Load authoritative disk _opt_config.json & mmd_threshold_{ticker}.json so fresh Weekend Retrain
+    # promotions/quarantines appear immediately before the next 22:10 AEST Daily Inference run
+    disk_model_configs = {}
+    disk_mmd_thresholds = {}
+    for sym_u in (active_universe or set(merged_signals.keys())):
+        opt_cfg_path = os.path.join(MODELS_DIR, f"ppo_{sym_u}_1d_opt_config.json")
+        if os.path.exists(opt_cfg_path):
+            try:
+                with open(opt_cfg_path, 'r', encoding='utf-8') as cf:
+                    disk_model_configs[sym_u] = json.load(cf)
+            except Exception:
+                pass
+        mmd_thr_path = os.path.join(MODELS_DIR, f"mmd_threshold_{sym_u}.json")
+        if os.path.exists(mmd_thr_path):
+            try:
+                with open(mmd_thr_path, 'r', encoding='utf-8') as tf_in:
+                    disk_mmd_thresholds[sym_u] = float(json.load(tf_in).get("p95_threshold", 0.0) or 0.0)
+            except Exception:
+                pass
+
+    # Scope post-retrain Live IR / WR strictly to trades closed AFTER each model's training_completed_at
     live_metrics = {}
     if df_ex is not None and not df_ex.empty:
         for t, group in df_ex.groupby('Ticker'):
             sorted_group = group.sort_values('Exit_Time') if 'Exit_Time' in group.columns else group
-            recent_group = sorted_group.tail(15)
-
             total_trades = len(sorted_group)
+
+            cutoff_str = (
+                disk_model_configs.get(t, {}).get("training_completed_at")
+                or merged_signals.get(t, {}).get("training_completed_at")
+            )
+            post_retrain_group = sorted_group
+            if cutoff_str and str(cutoff_str) not in ("UNKNOWN", "") and 'Exit_Time' in sorted_group.columns:
+                try:
+                    cutoff_dt = pd.to_datetime(cutoff_str, utc=True)
+                    post_retrain_group = sorted_group[pd.to_datetime(sorted_group['Exit_Time'], utc=True) >= cutoff_dt]
+                except Exception:
+                    post_retrain_group = sorted_group
+
+            recent_group = post_retrain_group.tail(15)
             recent_trades = len(recent_group)
             wins = len(recent_group[recent_group['Result'] == 'Win'])
             wr = (wins / recent_trades) * 100.0 if recent_trades > 0 else 0.0
 
-            mean_pnl = recent_group['PnL (%)'].mean()
+            mean_pnl = recent_group['PnL (%)'].mean() if recent_trades > 0 else 0.0
             if recent_trades >= 2:
                 std_pnl = recent_group['PnL (%)'].std(ddof=1)
                 raw_ir = (
@@ -934,36 +977,65 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
     last_run_str = "Unknown"
     neo4j_status = "Unknown"
 
-    raw_sig = bot_state.get("signals") if isinstance(bot_state.get("signals"), dict) else {}
-    raw_tkr = bot_state.get("tickers") if isinstance(bot_state.get("tickers"), dict) else {}
-    merged_signals = {}
-    for src in (raw_sig, raw_tkr):
-        for k, v in src.items():
-            if isinstance(v, dict):
-                sym_u = str(k).strip().upper()
-                if not active_universe or sym_u in active_universe:
-                    merged_signals.setdefault(sym_u, {}).update(v)
-
     action_map = {0: "HOLD", 1: "LONG", 2: "SHORT", 3: "CLOSE"}
 
-    def _find_threshold(d):
-        if not isinstance(d, dict):
-            return None
-        for k, v in d.items():
-            k_lower = k.lower()
-            if isinstance(v, (int, float)) and any(x in k_lower for x in ['threshold', 'limit', 'mmd_max', 'drift_max']):
-                return float(v)
-            if isinstance(v, dict):
-                res = _find_threshold(v)
-                if res is not None:
-                    return res
-        return None
+    for ticker, raw_data in merged_signals.items():
+        data = dict(raw_data)
+        disk_cfg = disk_model_configs.get(ticker, {})
+        tearsheet_cfg = data.get("tearsheet_metrics") if isinstance(data.get("tearsheet_metrics"), dict) else {}
 
-    for ticker, data in merged_signals.items():
+        # Detect if Weekend Retrain updated this model MORE recently than the last Daily Inference run
+        retrain_newer_than_inference = False
+        t_comp_str = disk_cfg.get("training_completed_at") or data.get("training_completed_at")
+        last_inf_str = data.get("last_inference_at")
+        if t_comp_str and str(t_comp_str) not in ("UNKNOWN", ""):
+            if not last_inf_str or str(last_inf_str) in ("UNKNOWN", ""):
+                retrain_newer_than_inference = True
+            else:
+                try:
+                    retrain_newer_than_inference = (
+                        pd.to_datetime(t_comp_str, utc=True) > pd.to_datetime(last_inf_str, utc=True)
+                    )
+                except Exception:
+                    retrain_newer_than_inference = False
+
+        # Also catch same-day quarantine stamps written by Weekend Retrain onto existing _opt_config.json
+        if disk_cfg.get("deployment_status") == "QUARANTINED_CASH" or tearsheet_cfg.get("deployment_status") == "QUARANTINED_CASH":
+            if data.get("lifecycle_stage") == "QUARANTINED_CASH" or disk_cfg.get("readiness_status") == "SUSPENDED_BASE_EDGE":
+                data["deployment_status"] = "QUARANTINED_CASH"
+                data["readiness_status"] = "SUSPENDED_BASE_EDGE"
+                data["probation_high_conviction"] = False
+
+        if retrain_newer_than_inference and disk_cfg:
+            # Overlay authoritative Weekend Retrain config fields over stale yesterday inference fields
+            for cfg_k in (
+                "model_id", "training_version", "training_completed_at", "input_size",
+                "deployment_status", "readiness_status", "probation_high_conviction",
+                "applied_confidence_threshold", "base_ir", "base_wr", "base_mdd_days", "psr_score"
+            ):
+                if cfg_k in disk_cfg and disk_cfg[cfg_k] is not None:
+                    data[cfg_k] = disk_cfg[cfg_k]
+            if isinstance(disk_cfg.get("canonical_signal"), dict):
+                data["canonical_signal"] = disk_cfg["canonical_signal"]
+                c_sig = disk_cfg["canonical_signal"]
+                if "action" in c_sig:
+                    data["action"] = c_sig["action"]
+                if "confidence_score" in c_sig:
+                    data["confidence_score"] = c_sig["confidence_score"]
+                elif isinstance(c_sig.get("model_output"), dict) and "confidence" in c_sig["model_output"]:
+                    data["confidence_score"] = c_sig["model_output"]["confidence"]
+            if disk_cfg.get("training_signal"):
+                data["signal"] = disk_cfg["training_signal"]
+            if "baseline_mmd" in tearsheet_cfg and tearsheet_cfg["baseline_mmd"] is not None:
+                data["drift_status"] = float(tearsheet_cfg["baseline_mmd"])
+            # Reset stale pre-retrain live counters until post-retrain trades occur
+            data["live_trades"] = live_metrics.get(ticker, {}).get("Trades", 0)
+            data["live_ir"] = live_metrics.get(ticker, {}).get("Live IR", 0.0)
+            data["live_wr"] = live_metrics.get(ticker, {}).get("Live WR", 0.0) / 100.0
+
         canon_blk = data.get("canonical_signal") if isinstance(data.get("canonical_signal"), dict) else {}
         meta_blk = canon_blk.get("metadata") if isinstance(canon_blk.get("metadata"), dict) else {}
         model_cfg = canon_blk.get("model_config") if isinstance(canon_blk.get("model_config"), dict) else {}
-        tearsheet_cfg = data.get("tearsheet_metrics") if isinstance(data.get("tearsheet_metrics"), dict) else {}
 
         raw_action = data.get("action", 0)
         if isinstance(raw_action, str):
@@ -985,18 +1057,27 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
             or meta_blk.get("lifecycle_phase")
             or ""
         ).strip().upper()
-        deployment = str(
-            data.get(
-                "deployment_status",
-                data.get("lifecycle_stage", meta_blk.get("deployment_status", model_cfg.get("deployment_status", tearsheet_cfg.get("deployment_status", "PRODUCTION_DEPLOYED")))),
-            )
-        )
 
-        is_probation = bool(
-            data.get("probation_high_conviction")
-            or meta_blk.get("probation_high_conviction", False)
-            or readiness_raw.startswith("PROBATION")
-        )
+        # Prefer tearsheet_metrics / lifecycle_stage when Weekend Retrain just promoted over a previously quarantined slot
+        if tearsheet_cfg.get("deployment_status") == "PRODUCTION_DEPLOYED" and data.get("lifecycle_stage") == "PRODUCTION_DEPLOYED":
+            deployment = "PRODUCTION_DEPLOYED"
+        else:
+            deployment = str(
+                data.get(
+                    "deployment_status",
+                    data.get("lifecycle_stage", meta_blk.get("deployment_status", model_cfg.get("deployment_status", tearsheet_cfg.get("deployment_status", "PRODUCTION_DEPLOYED")))),
+                )
+            )
+
+        if readiness_raw == "READY" and not bool(disk_cfg.get("probation_high_conviction", data.get("probation_high_conviction", False))):
+            is_probation = False
+        else:
+            is_probation = bool(
+                data.get("probation_high_conviction")
+                or meta_blk.get("probation_high_conviction", False)
+                or readiness_raw.startswith("PROBATION")
+            )
+
         raw_floor_val = (
             data.get("applied_confidence_threshold")
             or meta_blk.get("applied_confidence_threshold")
@@ -1016,6 +1097,11 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
         )
 
         sig_text = str(data.get("signal", "HOLD (Unknown)"))
+        if not is_vetoed_slot and mapped_from_sig := (
+            1 if sig_text.startswith("Go Long") else (2 if sig_text.startswith("Go Short") else (3 if sig_text.startswith("Close Position") else None))
+        ):
+            if retrain_newer_than_inference:
+                raw_action = mapped_from_sig
         mapped_action = "HOLD" if is_vetoed_slot else action_map.get(raw_action, "HOLD")
         current_atr = abs(float(data.get("atr_norm", meta_blk.get("atr_norm", 0.03)) or 0.03))
 
@@ -1044,10 +1130,10 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                 "Status": tag,
             })
 
-        if "base_ir" in data or "base_ir" in meta_blk:
-            base_ir = float(data.get("base_ir", meta_blk.get("base_ir", 0.0)) or 0.0)
-            base_wr = float(data.get("base_wr", meta_blk.get("base_wr", 0.0)) or 0.0) * 100.0
-            base_mdd = data.get("base_mdd_days", 0)
+        if "base_ir" in data or "base_ir" in meta_blk or "base_ir" in disk_cfg:
+            base_ir = float(data.get("base_ir", meta_blk.get("base_ir", disk_cfg.get("base_ir", 0.0))) or 0.0)
+            base_wr = float(data.get("base_wr", meta_blk.get("base_wr", disk_cfg.get("base_wr", 0.0))) or 0.0) * 100.0
+            base_mdd = data.get("base_mdd_days", disk_cfg.get("base_mdd_days", 0))
 
             payload_live_ir = data.get("live_ir", meta_blk.get("live_ir"))
             payload_live_wr = data.get("live_wr", meta_blk.get("live_wr"))
@@ -1105,7 +1191,6 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
             else:
                 decay_val = (live_ir / base_ir) if (live_trades >= 5 and base_ir > 0) else 1.0
 
-                # Exact parity with Quantum_Analysis_V11_1.py alpha-decay rule (0.30 & live_ir < 0.25)
                 if live_trades >= 5:
                     if live_ir < 0.0 or (base_ir > 0 and live_ir < 0.25 and decay_val < 0.30):
                         status_clean = "🔴 DEGRADED"
@@ -1128,32 +1213,35 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
                 elif "ABORTED" in status_clean:
                     lifecycle_stage = "🔴 HALTED"
 
-            mmd_drift = float(data.get("drift_status", meta_blk.get("drift_status", 0.0)) or 0.0)
-            extracted_limit = _find_threshold(data)
+            mmd_drift = float(
+                data.get("drift_status", meta_blk.get("drift_status", tearsheet_cfg.get("baseline_mmd", 0.0))) or 0.0
+            )
+            # Read true MMD p95 threshold explicitly (never match applied_confidence_threshold!)
+            explicit_mmd_thr = (
+                meta_blk.get("mmd_threshold")
+                or data.get("mmd_threshold")
+                or disk_mmd_thresholds.get(ticker)
+            )
             volatility_scaled_limit = float(np.clip(current_atr * 6.5, 0.35, 0.45))
-            if extracted_limit is None or extracted_limit <= 0.10:
+            if explicit_mmd_thr is None or float(explicit_mmd_thr) <= 0.01:
                 dynamic_mmd_limit = volatility_scaled_limit
             else:
-                dynamic_mmd_limit = min(0.45, max(float(extracted_limit), volatility_scaled_limit))
+                dynamic_mmd_limit = min(0.45, max(float(explicit_mmd_thr), 0.35))
 
             mmd_attribution = data.get("mmd_attribution") or meta_blk.get("mmd_attribution") or {}
             canary_eligible = bool(data.get("canary_promotion_eligible", meta_blk.get("canary_promotion_eligible", False)))
             shadow_trades = int(data.get("shadow_trades", meta_blk.get("shadow_trades", 0)) or 0)
             psr_score = float(
-                data.get("psr_score", meta_blk.get("psr_score", model_cfg.get("psr_score", tearsheet_cfg.get("psr_score", 0.0))))
+                data.get("psr_score", meta_blk.get("psr_score", model_cfg.get("psr_score", tearsheet_cfg.get("psr_score", disk_cfg.get("psr_score", 0.0)))))
                 or 0.0
             )
 
-            # Resolve active model input feature count (15-feat V11.1 vs 30-feat surviving incumbent)
-            feat_count = data.get("input_size") or meta_blk.get("input_size") or model_cfg.get("input_size")
-            if feat_count is None:
-                opt_cfg_path = os.path.join(MODELS_DIR, f"ppo_{ticker}_1d_opt_config.json")
-                if os.path.exists(opt_cfg_path):
-                    try:
-                        with open(opt_cfg_path, 'r', encoding='utf-8') as cf:
-                            feat_count = json.load(cf).get("input_size")
-                    except Exception:
-                        feat_count = None
+            feat_count = (
+                disk_cfg.get("input_size")
+                or data.get("input_size")
+                or meta_blk.get("input_size")
+                or model_cfg.get("input_size")
+            )
 
             if readiness_status in ("SUSPENDED_BASE_EDGE", "SUSPENDED_DRIFT") or deployment.upper() == "QUARANTINED_CASH":
                 deployment = "QUARANTINED_CASH"
@@ -4227,7 +4315,7 @@ with tab3:
                 critical_vulns.append(
                     f"<li><span style='color: #ff4b4b;'>🚨 <strong>Compounding Edge Deficit ({edge_score:.1f}/25 Pillar | Lifetime CAGR: {c_all:.1%} | Sharpe: {shp_all_val:.2f} Life / {shp_90_val:.2f} 90D / {shp_28_val:.2f} 28D):</strong></span> "
                     f"Risk controls are institutional-grade, but net compounding is trailing the &gt;1.5 Sharpe / &gt;20% CAGR benchmark. "
-                    f"<em>Action:</em> Track V12 exit-engine payoff lift (2% Long / 25% Short TP caps + 1.10R ratchet) and audit idle cash drag.</li>"
+                    f"<em>Action:</em> Track V12 exit-engine payoff lift (32% Long / 25% Short TP caps + 1.10R ratchet) and audit idle cash drag.</li>"
                 )
 
             # 2. Active 28D Payoff Compression
