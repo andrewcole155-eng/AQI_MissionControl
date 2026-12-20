@@ -1096,11 +1096,14 @@ def parse_latest_run_logic(logs, bot_state=None, df_ex=None):
             or "QUARANTINE" in deployment.upper()
         )
 
+        # ✅ Option 1: Clean standard assignment (Recommended)
         sig_text = str(data.get("signal", "HOLD (Unknown)"))
-        if not is_vetoed_slot and mapped_from_sig := (
-            1 if sig_text.startswith("Go Long") else (2 if sig_text.startswith("Go Short") else (3 if sig_text.startswith("Close Position") else None))
-        ):
-            if retrain_newer_than_inference:
+        if not is_vetoed_slot and retrain_newer_than_inference:
+            mapped_from_sig = (
+                1 if sig_text.startswith("Go Long")
+                else (2 if sig_text.startswith("Go Short") else (3 if sig_text.startswith("Close Position") else None))
+            )
+            if mapped_from_sig is not None:
                 raw_action = mapped_from_sig
         mapped_action = "HOLD" if is_vetoed_slot else action_map.get(raw_action, "HOLD")
         current_atr = abs(float(data.get("atr_norm", meta_blk.get("atr_norm", 0.03)) or 0.03))
